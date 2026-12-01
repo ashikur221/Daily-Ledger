@@ -19,6 +19,8 @@ export default function NotificationBell() {
   const [open, setOpen] = useState(false);
   const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [mobileTop, setMobileTop] = useState(null);
+  const btnRef = useRef(null);
 
   const loadNotifications = async () => {
     try {
@@ -68,6 +70,12 @@ export default function NotificationBell() {
 
   const handleToggleOpen = async () => {
     const nextOpen = !open;
+    if (nextOpen && btnRef.current && window.innerWidth <= 540) {
+      const rect = btnRef.current.getBoundingClientRect();
+      setMobileTop(Math.max(12, Math.round(rect.bottom + 10)));
+    } else {
+      setMobileTop(null);
+    }
     setOpen(nextOpen);
     if (nextOpen) {
       setLoading(true);
@@ -106,6 +114,7 @@ export default function NotificationBell() {
   return (
     <div className="notif-bell-wrap" ref={containerRef}>
       <button
+        ref={btnRef}
         type="button"
         className={`notif-bell-btn ${open ? 'active' : ''}`}
         onClick={handleToggleOpen}
@@ -122,7 +131,12 @@ export default function NotificationBell() {
       </button>
 
       {open && (
-        <div className="notif-popover" role="dialog" aria-label="Recent notifications">
+        <div
+          className="notif-popover"
+          role="dialog"
+          aria-label="Recent notifications"
+          style={mobileTop !== null ? { position: 'fixed', top: `${mobileTop}px`, left: '12px', right: '12px', width: 'auto' } : undefined}
+        >
           <div className="notif-popover-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <span className="notif-popover-title">Notifications</span>
