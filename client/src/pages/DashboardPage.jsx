@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { v4 as uuidv4 } from 'uuid';
 import { Plus, Wallet, Pencil, Receipt, ChevronRight } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
+import NotificationBell from '../components/NotificationBell';
 import db from '../db/localDb';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -320,9 +321,12 @@ export default function DashboardPage() {
     <div className="pitch-dashboard">
       {/* 1. Neon Glowing Cash in Hand Hero — matching Expense Summary Circle */}
       <div className="panel p-4 expense-total-panel">
-        <div className="finance-summary-heading">
-          <Wallet size={18} strokeWidth={ICON_STROKE} className="finance-summary-icon" aria-hidden="true" />
-          <h2>CASH SUMMARY</h2>
+        <div className="finance-summary-heading-row">
+          <div className="finance-summary-heading" style={{ marginBottom: 0 }}>
+            <Wallet size={18} strokeWidth={ICON_STROKE} className="finance-summary-icon" aria-hidden="true" />
+            <h2>CASH SUMMARY</h2>
+          </div>
+          <NotificationBell />
         </div>
 
         <div className="balance-screen" style={{ paddingTop: '8px', paddingBottom: '6px' }}>

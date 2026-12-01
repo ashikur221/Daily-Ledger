@@ -13,4 +13,12 @@ db.version(1).stores({
   syncQueue:    '++id, entity, operation, localId, retries, createdAt',
 });
 
+db.version(2).stores({
+  transactions:  'localId, type, date, account, synced, isDeleted',
+  accounts:      'localId, name, type, synced, isDeleted',
+  tools:         'localId, toolType, synced, isDeleted',
+  syncQueue:     '++id, entity, operation, localId, retries, createdAt',
+  notifications: 'id, type, isRead, createdAt, dedupeKey, relatedTransactionId',
+});
+
 export default db;

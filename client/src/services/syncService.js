@@ -13,9 +13,11 @@ export const clearLocalUserData = async () => {
     db.accounts.clear(),
     db.tools.clear(),
     db.syncQueue.clear(),
+    db.notifications.clear(),
   ]);
   localStorage.removeItem(LAST_SYNC_KEY);
   window.dispatchEvent(new CustomEvent('daily_ledger:data_updated', { detail: { cleared: true } }));
+  window.dispatchEvent(new CustomEvent('daily_ledger:notifications_updated'));
 };
 
 /**

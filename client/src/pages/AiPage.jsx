@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Sparkles,
   Target,
@@ -36,6 +37,7 @@ import {
 export default function AiPage() {
   const { user } = useAuth();
   const toast = useToast();
+  const navigate = useNavigate();
 
   const [prompt, setPrompt] = useState('');
   const [loading, setLoading] = useState(false);
@@ -1286,6 +1288,17 @@ export default function AiPage() {
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => {
+                        setShowInsightsModal(false);
+                        navigate('/notifications');
+                      }}
+                      style={{ height: '34px', padding: '0 12px', fontSize: '0.76rem', borderRadius: '8px' }}
+                    >
+                      History
+                    </button>
                     <button
                       type="button"
                       className="secondary"

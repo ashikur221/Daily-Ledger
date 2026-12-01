@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { v4 as uuidv4 } from 'uuid';
 import { ListOrdered, Receipt, Search, Tag, X } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
@@ -29,6 +30,8 @@ export default function TransactionsPage() {
   const { isOnline, refreshPendingCount } = useAuth();
   const toast = useToast();
   const { confirm } = useConfirm();
+  const [searchParams] = useSearchParams();
+  const highlightId = searchParams.get('highlight') || '';
 
   const [transactions, setTransactions] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -188,6 +191,29 @@ export default function TransactionsPage() {
 
     return Object.values(groups).sort((a, b) => b.date.localeCompare(a.date));
   }, [filteredExpenses]);
+
+  // When navigated via ?highlight=<localId> from a notification, ensure that group is visible & scroll to it
+  useEffect(() => {
+    if (!highlightId || loading) return;
+    const idx = groupedByDate.findIndex((g) => g.items.some((item) => item.localId === highlightId));
+    if (idx === -1) {
+      if (hasActiveFilters) {
+        clearAllFilters();
+      }
+      return;
+    }
+    if (idx >= visibleCount) {
+      setVisibleCount(idx + 5);
+      return;
+    }
+    const timer = setTimeout(() => {
+      const el = document.querySelector(`[data-tx-id="${CSS.escape(highlightId)}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [highlightId, loading, groupedByDate, visibleCount, hasActiveFilters]);
 
   useEffect(() => {
     if (!loadMoreRef.current) return;
@@ -451,6 +477,7 @@ export default function TransactionsPage() {
                       key={item.localId}
                       item={item}
                       fmt={fmt}
+                      highlighted={highlightId === item.localId}
                       onEdit={handleOpenEdit}
                       onDelete={handleDelete}
                     />

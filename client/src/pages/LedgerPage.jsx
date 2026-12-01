@@ -1,6 +1,22 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { Receipt, Search, X, Copy, Share2, Tag } from 'lucide-react';
+import { Receipt, Search, X, Copy, Share2, Tag, Download, FileText, BarChart3 } from 'lucide-react';
+import { ICON_STROKE } from '../components/AppIcons';
+import db from '../db/localDb';
+import api from '../services/api';
+import { queueSync } from '../services/syncService';
+import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
+import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
+import { useConfirm } from '../context/ConfirmContext';
+import TransactionRow, { formatDateGroupHeading } from '../components/TransactionRow';
+import AdvancedDateFilter from '../components/AdvancedDateFilter';
+import {
+  resolveDateRange,
+  isExpenseInDateRange,
+  getExpenseDateKey,
+} from '../utils/dateFilters';
+import { exportExpensesToCSV, exportExpensesToPDF } from '../utils/expenseExport';
 
 const EXPENSE_CATEGORIES = [
   { value: 'Food & drinks', label: 'Food & Drinks' },
@@ -14,15 +30,19 @@ const EXPENSE_CATEGORIES = [
   { value: 'Laundry & household', label: 'Household & Utilities' },
   { value: 'General', label: 'General / Other' },
 ];
-import { ICON_STROKE } from '../components/AppIcons';
-import db from '../db/localDb';
-import api from '../services/api';
-import { queueSync } from '../services/syncService';
-import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
-import { useAuth } from '../context/AuthContext';
-import { useToast } from '../context/ToastContext';
-import { useConfirm } from '../context/ConfirmContext';
-import TransactionRow, { formatDateGroupHeading } from '../components/TransactionRow';
+
+function matchesExpenseCategory(txCategory, selectedCategory) {
+  if (!selectedCategory || selectedCategory === 'all') return true;
+  const txCat = (txCategory || 'General').trim();
+  const catOption = EXPENSE_CATEGORIES.find((c) => c.value === selectedCategory);
+  const matchValue = txCat.toLowerCase() === selectedCategory.toLowerCase();
+  const matchLabel = catOption && txCat.toLowerCase() === catOption.label.toLowerCase();
+  const prefix = selectedCategory.toLowerCase().split('&')[0].trim();
+  const matchPartial =
+    selectedCategory.toLowerCase().startsWith(txCat.toLowerCase()) ||
+    (prefix && txCat.toLowerCase().startsWith(prefix));
+  return Boolean(matchValue || matchLabel || matchPartial);
+}
 
 export default function LedgerPage({ initialType = '' }) {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -32,10 +52,13 @@ export default function LedgerPage({ initialType = '' }) {
   const [transactions, setTransactions] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  // Search state
+  // Search, category, and advanced date filter state
   const [searchInput, setSearchInput] = useState('');
   const [activeSearch, setActiveSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('all');
+  const [datePreset, setDatePreset] = useState('all');
+  const [customStartDate, setCustomStartDate] = useState('');
+  const [customEndDate, setCustomEndDate] = useState('');
 
   // Date Range Share state
   const [fromDate, setFromDate] = useState('');
@@ -140,63 +163,117 @@ export default function LedgerPage({ initialType = '' }) {
     return daySet.size;
   }, [allExpenses]);
 
-  // Submitted search matches & calculation
-  const searchResults = useMemo(() => {
-    const q = activeSearch.trim().toLowerCase();
-    const hasFilter = q || selectedCategory !== 'all';
-    if (!hasFilter) return null;
+  // Active date range (inclusive, timezone-safe)
+  const dateRange = useMemo(() => {
+    return resolveDateRange(datePreset, customStartDate, customEndDate);
+  }, [datePreset, customStartDate, customEndDate]);
 
-    const matches = allExpenses.filter((t) => {
-      const txCat = (t.category || 'General').trim();
-      let catMatch = true;
-      if (selectedCategory !== 'all') {
-        const catOption = EXPENSE_CATEGORIES.find(c => c.value === selectedCategory);
-        const matchValue = txCat.toLowerCase() === selectedCategory.toLowerCase();
-        const matchLabel = catOption && txCat.toLowerCase() === catOption.label.toLowerCase();
-        const matchPartial = selectedCategory.toLowerCase().startsWith(txCat.toLowerCase()) ||
-          txCat.toLowerCase().startsWith(selectedCategory.toLowerCase().split('&')[0].trim());
-        catMatch = matchValue || matchLabel || matchPartial;
+  const effectiveSearch = (searchInput || activeSearch).trim();
+  const hasActiveFilters = Boolean(
+    effectiveSearch || selectedCategory !== 'all' || datePreset !== 'all'
+  );
+
+  // Category options merged from standard list + any custom categories in expenses
+  const categoryOptions = useMemo(() => {
+    const map = new Map();
+    EXPENSE_CATEGORIES.forEach((c) => map.set(c.value.toLowerCase(), c));
+    allExpenses.forEach((tx) => {
+      const cat = (tx.category || '').trim();
+      if (cat && !map.has(cat.toLowerCase())) {
+        map.set(cat.toLowerCase(), { value: cat, label: cat });
       }
-      const textMatch = !q || (t.note || '').toLowerCase().includes(q) ||
-        txCat.toLowerCase().includes(q);
-      return catMatch && textMatch;
     });
+    return Array.from(map.values());
+  }, [allExpenses]);
 
-    const sum = matches.reduce((acc, t) => acc + (Number(t.amount) || 0), 0);
+  const categoryLabelMap = useMemo(() => {
+    const map = new Map();
+    categoryOptions.forEach((c) => map.set(c.value.toLowerCase(), c.label));
+    return map;
+  }, [categoryOptions]);
+
+  // Combined filtering: Date + Category + Search text
+  const filteredExpenses = useMemo(() => {
+    if (!dateRange.isValid) return [];
+    const q = effectiveSearch.toLowerCase();
+
+    return allExpenses.filter((tx) => {
+      if (!isExpenseInDateRange(tx.date, dateRange)) return false;
+      const txCat = (tx.category || 'General').trim();
+      if (!matchesExpenseCategory(txCat, selectedCategory)) return false;
+      if (q) {
+        const note = (tx.note || '').toLowerCase();
+        const account = (tx.account || '').toLowerCase();
+        const cat = txCat.toLowerCase();
+        const catLabel = (categoryLabelMap.get(cat) || cat).toLowerCase();
+        if (!note.includes(q) && !cat.includes(q) && !catLabel.includes(q) && !account.includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [allExpenses, dateRange, effectiveSearch, selectedCategory, categoryLabelMap]);
+
+  const filteredTotal = useMemo(() => {
+    return filteredExpenses.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+  }, [filteredExpenses]);
+
+  const filteredUniqueDays = useMemo(() => {
+    const daySet = new Set(filteredExpenses.map((t) => getExpenseDateKey(t.date)).filter(Boolean));
+    return daySet.size;
+  }, [filteredExpenses]);
+
+  // Dynamic category breakdown for active filtered expenses
+  const categoryBreakdown = useMemo(() => {
+    if (filteredExpenses.length === 0) return [];
+    const totals = new Map();
+    filteredExpenses.forEach((tx) => {
+      const rawCat = (tx.category || 'General').trim();
+      const label = categoryLabelMap.get(rawCat.toLowerCase()) || rawCat;
+      const existing = totals.get(label) || { value: rawCat, label, amount: 0, count: 0 };
+      existing.amount += Number(tx.amount) || 0;
+      existing.count += 1;
+      totals.set(label, existing);
+    });
+    const list = Array.from(totals.values()).sort((a, b) => b.amount - a.amount);
+    return list.map((item) => ({
+      ...item,
+      percent: filteredTotal > 0 ? Math.max(1, Math.round((item.amount / filteredTotal) * 100)) : 0,
+    }));
+  }, [filteredExpenses, filteredTotal, categoryLabelMap]);
+
+  // Filter summary metadata
+  const searchResults = useMemo(() => {
+    if (!hasActiveFilters) return null;
+    const selectedCatLabel =
+      selectedCategory !== 'all'
+        ? categoryLabelMap.get(selectedCategory.toLowerCase()) || selectedCategory
+        : null;
     const label = [
-      activeSearch.trim() ? `"${activeSearch.trim()}"` : null,
-      selectedCategory !== 'all' ? EXPENSE_CATEGORIES.find(c => c.value === selectedCategory)?.label || selectedCategory : null,
-    ].filter(Boolean).join(' · ');
-    return {
-      query: label,
-      count: matches.length,
-      total: sum,
-    };
-  }, [allExpenses, activeSearch, selectedCategory]);
+      effectiveSearch ? `"${effectiveSearch}"` : null,
+      selectedCatLabel,
+      datePreset !== 'all' ? dateRange.label : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
 
-  // Group expenses by Date
+    return {
+      query: label || 'Filtered Expenses',
+      count: filteredExpenses.length,
+      total: filteredTotal,
+      rangeText: dateRange.rangeText,
+      isValidRange: dateRange.isValid,
+      rangeError: dateRange.error,
+    };
+  }, [hasActiveFilters, effectiveSearch, selectedCategory, categoryLabelMap, datePreset, dateRange, filteredExpenses.length, filteredTotal]);
+
+  // Group filtered expenses by Date
   const groupedByDate = useMemo(() => {
-    const q = activeSearch.trim().toLowerCase();
     const groups = {};
 
-    allExpenses.forEach((tx) => {
-      const txCat = (tx.category || 'General').trim();
-      if (selectedCategory !== 'all') {
-        // Match exact value OR label (handles legacy stored values)
-        const catOption = EXPENSE_CATEGORIES.find(c => c.value === selectedCategory);
-        const matchValue = txCat.toLowerCase() === selectedCategory.toLowerCase();
-        const matchLabel = catOption && txCat.toLowerCase() === catOption.label.toLowerCase();
-        // Also match if the stored value starts with or is contained in the selected value (e.g. 'Food' in 'Food & drinks')
-        const matchPartial = selectedCategory.toLowerCase().startsWith(txCat.toLowerCase()) ||
-          txCat.toLowerCase().startsWith(selectedCategory.toLowerCase().split('&')[0].trim());
-        if (!matchValue && !matchLabel && !matchPartial) return;
-      }
-      if (q) {
-        const titleMatch = (tx.note || '').toLowerCase().includes(q) || txCat.toLowerCase().includes(q);
-        if (!titleMatch) return;
-      }
-
-      const dateKey = new Date(tx.date).toISOString().split('T')[0];
+    filteredExpenses.forEach((tx) => {
+      const dateKey = getExpenseDateKey(tx.date);
+      if (!dateKey) return;
 
       if (!groups[dateKey]) {
         groups[dateKey] = {
@@ -220,12 +297,12 @@ export default function LedgerPage({ initialType = '' }) {
 
     // Sort dates newest to oldest
     return Object.values(groups).sort((a, b) => b.date.localeCompare(a.date));
-  }, [allExpenses, activeSearch, selectedCategory]);
+  }, [filteredExpenses]);
 
-  // Reset visibleCount when search changes so first matches show up immediately
+  // Reset visibleCount whenever any filter changes so pagination starts at page 1
   useEffect(() => {
     setVisibleCount(INITIAL_BATCH_SIZE);
-  }, [activeSearch, selectedCategory]);
+  }, [effectiveSearch, selectedCategory, datePreset, customStartDate, customEndDate]);
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
@@ -236,6 +313,63 @@ export default function LedgerPage({ initialType = '' }) {
     setSearchInput('');
     setActiveSearch('');
     setSelectedCategory('all');
+    setDatePreset('all');
+    setCustomStartDate('');
+    setCustomEndDate('');
+  };
+
+  const handleChangeDatePreset = (nextPreset) => {
+    setDatePreset(nextPreset);
+    if (nextPreset === 'custom' && !customStartDate && !customEndDate) {
+      const todayKey = getExpenseDateKey(new Date());
+      setCustomStartDate(todayKey);
+      setCustomEndDate(todayKey);
+    }
+  };
+
+  const handleExportCSV = () => {
+    if (!dateRange.isValid) {
+      toast.warning(dateRange.error || 'Please fix the custom date range first.');
+      return;
+    }
+    if (filteredExpenses.length === 0) {
+      toast.warning('No matching expenses to export.');
+      return;
+    }
+    const selectedCatLabel =
+      selectedCategory !== 'all'
+        ? categoryLabelMap.get(selectedCategory.toLowerCase()) || selectedCategory
+        : 'All Categories';
+    exportExpensesToCSV(filteredExpenses, {
+      rangeText: dateRange.rangeText,
+      categoryLabel: selectedCatLabel,
+      searchQuery: effectiveSearch,
+    });
+    toast.success(`Exported ${filteredExpenses.length} expense${filteredExpenses.length === 1 ? '' : 's'} to CSV!`);
+  };
+
+  const handleExportPDF = () => {
+    if (!dateRange.isValid) {
+      toast.warning(dateRange.error || 'Please fix the custom date range first.');
+      return;
+    }
+    if (filteredExpenses.length === 0) {
+      toast.warning('No matching expenses to export.');
+      return;
+    }
+    const selectedCatLabel =
+      selectedCategory !== 'all'
+        ? categoryLabelMap.get(selectedCategory.toLowerCase()) || selectedCategory
+        : 'All Categories';
+    const ok = exportExpensesToPDF(filteredExpenses, {
+      rangeText: dateRange.rangeText,
+      categoryLabel: selectedCatLabel,
+      searchQuery: effectiveSearch,
+      categoryBreakdown,
+    });
+    if (!ok) {
+      toast.error('Could not open PDF print dialog.');
+    }
   };
 
   // Infinite Scroll / Virtual batching via IntersectionObserver
@@ -506,34 +640,62 @@ export default function LedgerPage({ initialType = '' }) {
 
   return (
     <div className="pitch-dashboard">
-      {/* 1. EXPENSE SUMMARY CARD with the EXACT SAME NEON CIRCLE DESIGN AS TODAY TAB */}
+      {/* 1. EXPENSE SUMMARY CARD with dynamic filter support */}
       <div className="panel p-4 expense-total-panel">
         <div className="finance-summary-heading">
           <Receipt size={18} strokeWidth={ICON_STROKE} className="finance-summary-icon" aria-hidden="true" />
-          <h2>EXPENSE SUMMARY</h2>
+          <h2>{hasActiveFilters ? 'FILTERED EXPENSE SUMMARY' : 'EXPENSE SUMMARY'}</h2>
         </div>
 
         <div className="finance-summary-wrap">
           {/* Exactly identical structure and typography as Today tab */}
           <div className="balance-ring">
             <div className="balance-inner">
-              <div className="balance-label">TOTAL EXPENSE</div>
+              <div className="balance-label">{hasActiveFilters ? 'FILTERED TOTAL' : 'TOTAL EXPENSE'}</div>
               <div id="expensePageTotal" className="balance-amount">
-                {fmt(totalExpenseAmount)}
+                {fmt(hasActiveFilters ? filteredTotal : totalExpenseAmount)}
               </div>
               <div className="balance-subtitle">
-                Calculated from {uniqueRecordedDays} recorded days
+                {hasActiveFilters
+                  ? `${filteredExpenses.length} ${filteredExpenses.length === 1 ? 'entry' : 'entries'} · ${filteredUniqueDays} ${filteredUniqueDays === 1 ? 'day' : 'days'}`
+                  : `Calculated from ${uniqueRecordedDays} recorded days`}
               </div>
             </div>
           </div>
         </div>
       </div>
 
-      {/* 2. Search by Title & Category */}
+      {/* 2. Search by Title, Category & Advanced Date Filter */}
       <div className="panel">
-        <div>
-          <h2 className="panel-title">Search & Filter</h2>
-          <p className="panel-sub">Find your expenses by title or filter by category.</p>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '10px' }}>
+          <div>
+            <h2 className="panel-title">Search & Filter</h2>
+            <p className="panel-sub">Combine title search, category filter, and date range to inspect expenses.</p>
+          </div>
+          {allExpenses.length > 0 && (
+            <div className="adv-export-actions">
+              <button
+                type="button"
+                className="secondary adv-export-btn"
+                onClick={handleExportCSV}
+                disabled={!dateRange.isValid || filteredExpenses.length === 0}
+                title="Export matching expenses to CSV"
+              >
+                <Download size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                <span>CSV</span>
+              </button>
+              <button
+                type="button"
+                className="secondary adv-export-btn"
+                onClick={handleExportPDF}
+                disabled={!dateRange.isValid || filteredExpenses.length === 0}
+                title="Export matching expenses to PDF"
+              >
+                <FileText size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                <span>PDF</span>
+              </button>
+            </div>
+          )}
         </div>
 
         <form onSubmit={handleSearchSubmit} className="expense-search-form">
@@ -542,7 +704,7 @@ export default function LedgerPage({ initialType = '' }) {
               id="historySearch"
               type="text"
               className="field"
-              placeholder="Search by expense title..."
+              placeholder="Search by expense title, category, or account..."
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
             />
@@ -550,9 +712,12 @@ export default function LedgerPage({ initialType = '' }) {
               <button
                 type="button"
                 className="expense-search-clear-icon"
-                onClick={handleClearSearch}
-                title="Clear search"
-                aria-label="Clear search"
+                onClick={() => {
+                  setSearchInput('');
+                  setActiveSearch('');
+                }}
+                title="Clear search text"
+                aria-label="Clear search text"
               >
                 <X size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
               </button>
@@ -575,11 +740,11 @@ export default function LedgerPage({ initialType = '' }) {
             <select
               className="tx-category-select"
               value={selectedCategory}
-              onChange={(e) => { setSelectedCategory(e.target.value); setVisibleCount(INITIAL_BATCH_SIZE); }}
+              onChange={(e) => setSelectedCategory(e.target.value)}
               aria-label="Filter expenses by category"
             >
               <option value="all">All Categories</option>
-              {EXPENSE_CATEGORIES.map((cat) => (
+              {categoryOptions.map((cat) => (
                 <option key={cat.value} value={cat.value}>{cat.label}</option>
               ))}
             </select>
@@ -596,34 +761,87 @@ export default function LedgerPage({ initialType = '' }) {
           )}
         </div>
 
-        {/* Submitted Search/Filter Summary */}
+        {/* Advanced Quick Date Filters + Custom Range */}
+        <AdvancedDateFilter
+          preset={datePreset}
+          customStart={customStartDate}
+          customEnd={customEndDate}
+          dateRange={dateRange}
+          onChangePreset={handleChangeDatePreset}
+          onChangeCustomStart={setCustomStartDate}
+          onChangeCustomEnd={setCustomEndDate}
+          onResetDate={() => {
+            setDatePreset('all');
+            setCustomStartDate('');
+            setCustomEndDate('');
+          }}
+        />
+
+        {/* Dynamic Expense Summary & Category Breakdown */}
         {searchResults && (
-          <div className="expense-search-summary">
-            <div>
-              <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
-                Total spent on <strong style={{ color: '#f8fafc' }}>{searchResults.query}</strong>
+          <div className="expense-search-summary-card">
+            <div className="expense-search-summary" style={{ marginTop: 0, border: 0, padding: 0, background: 'transparent' }}>
+              <div>
+                <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
+                  Showing <strong style={{ color: '#f8fafc' }}>{searchResults.query}</strong>
+                  {searchResults.rangeText ? ` · ${searchResults.rangeText}` : ''}
+                </div>
+                <div style={{ fontSize: '1.25rem', fontWeight: 800, color: '#38bdf8', marginTop: '2px' }}>
+                  {fmt(searchResults.total)}{' '}
+                  <span style={{ fontSize: '0.78rem', fontWeight: 500, color: '#94a3b8' }}>
+                    ({searchResults.count} matching {searchResults.count === 1 ? 'entry' : 'entries'})
+                  </span>
+                </div>
               </div>
-              <div style={{ fontSize: '1.2rem', fontWeight: 800, color: '#38bdf8', marginTop: '2px' }}>
-                {fmt(searchResults.total)}{' '}
-                <span style={{ fontSize: '0.78rem', fontWeight: 500, color: '#94a3b8' }}>
-                  ({searchResults.count} matching {searchResults.count === 1 ? 'entry' : 'entries'})
-                </span>
-              </div>
+              <button
+                type="button"
+                className="secondary"
+                onClick={handleClearSearch}
+                style={{ padding: '6px 12px', fontSize: '0.78rem', fontWeight: 600, borderRadius: '8px' }}
+              >
+                Clear All Filters
+              </button>
             </div>
-            <button
-              type="button"
-              className="secondary"
-              onClick={handleClearSearch}
-              style={{ padding: '6px 12px', fontSize: '0.78rem', fontWeight: 600, borderRadius: '8px' }}
-            >
-              Clear All
-            </button>
+
+            {categoryBreakdown.length > 0 && (
+              <div className="adv-cat-breakdown">
+                <div className="adv-cat-breakdown-heading">
+                  <BarChart3 size={13} strokeWidth={ICON_STROKE} color="#38bdf8" aria-hidden="true" />
+                  <span>Category Breakdown</span>
+                </div>
+                <div className="adv-cat-breakdown-grid">
+                  {categoryBreakdown.slice(0, 6).map((cat) => (
+                    <button
+                      key={cat.label}
+                      type="button"
+                      className={`adv-cat-item ${matchesExpenseCategory(cat.value, selectedCategory) && selectedCategory !== 'all' ? 'active' : ''}`}
+                      onClick={() =>
+                        setSelectedCategory((prev) =>
+                          prev !== 'all' && matchesExpenseCategory(cat.value, prev) ? 'all' : cat.value
+                        )
+                      }
+                      title={`Click to filter by ${cat.label}`}
+                    >
+                      <div className="adv-cat-item-top">
+                        <span className="adv-cat-name">{cat.label}</span>
+                        <span className="adv-cat-amount">
+                          {fmt(cat.amount)} <span className="adv-cat-meta">({cat.count} · {cat.percent}%)</span>
+                        </span>
+                      </div>
+                      <div className="adv-cat-bar-track">
+                        <div className="adv-cat-bar-fill" style={{ width: `${cat.percent}%` }} />
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
 
       {/* 3. Search/Filter Results */}
-      {(activeSearch || selectedCategory !== 'all') && (
+      {hasActiveFilters && (
         <div className="tx-history-stream">
           {groupedByDate.length === 0 ? (
             <div className="panel text-center py-8">
@@ -631,11 +849,9 @@ export default function LedgerPage({ initialType = '' }) {
                 <Search size={32} strokeWidth={ICON_STROKE} aria-hidden="true" />
               </div>
               <p className="panel-sub" style={{ marginBottom: '14px' }}>
-                {activeSearch && selectedCategory !== 'all'
-                  ? `No expenses found matching "${activeSearch}" in that category.`
-                  : activeSearch
-                  ? `No expenses found matching "${activeSearch}".`
-                  : 'No expenses found in that category.'}
+                {!dateRange.isValid
+                  ? dateRange.error
+                  : `No expenses match your active filters${datePreset !== 'all' ? ` for ${dateRange.rangeText}` : ''}.`}
               </p>
               <button
                 type="button"
@@ -643,7 +859,7 @@ export default function LedgerPage({ initialType = '' }) {
                 onClick={handleClearSearch}
                 style={{ padding: '7px 16px', fontSize: '0.82rem', fontWeight: 600 }}
               >
-                Clear Search
+                Clear All Filters
               </button>
             </div>
           ) : (

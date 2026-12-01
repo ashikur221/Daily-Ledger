@@ -1,5 +1,5 @@
 import React from 'react';
-import { BrowserRouter, Routes, Route, NavLink, Navigate, useLocation } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, NavLink, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import {
   Menu,
   Settings,
@@ -15,6 +15,7 @@ import {
   ListOrdered,
   Code2,
   ChevronRight,
+  Bell,
 } from 'lucide-react';
 import { ICON_STROKE } from './components/AppIcons';
 import ScrollToTop from './components/ScrollToTop';
@@ -34,6 +35,7 @@ import AdminPage from './pages/AdminPage';
 import DeveloperPage from './pages/DeveloperPage';
 import ProductivityPage from './pages/ProductivityPage';
 import AiPage from './pages/AiPage';
+import NotificationsPage from './pages/NotificationsPage';
 import LoginPage from './pages/LoginPage';
 import RegisterPage from './pages/RegisterPage';
 import { seedInitialDataIfNeeded } from './db/seedHelper';
@@ -53,7 +55,57 @@ function AppContent() {
   const toast = useToast();
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
   const location = useLocation();
+  const navigate = useNavigate();
   const isAiPage = location.pathname.startsWith('/ai') || location.pathname.startsWith('/reports');
+
+  // Deep-link handling for System Tray Notification clicks (SW postMessage & fallback Notification.onclick)
+  React.useEffect(() => {
+    const openTarget = (rawUrl, notificationId) => {
+      const target =
+        rawUrl ||
+        (notificationId ? `/notifications?id=${encodeURIComponent(notificationId)}` : '/notifications');
+      if (!user) {
+        try {
+          sessionStorage.setItem('daily_ledger_pending_notif_url', target);
+        } catch {}
+        return;
+      }
+      navigate(target);
+    };
+
+    const handleSwMessage = (event) => {
+      if (event.data?.type === 'DAILY_LEDGER_NOTIFICATION_CLICK') {
+        openTarget(event.data.url, event.data.notificationId);
+      }
+    };
+
+    const handleCustomOpen = (event) => {
+      openTarget(event.detail?.url, event.detail?.notificationId);
+    };
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+    window.addEventListener('daily_ledger:open_notification', handleCustomOpen);
+    return () => {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+      window.removeEventListener('daily_ledger:open_notification', handleCustomOpen);
+    };
+  }, [user, navigate]);
+
+  // Complete deferred notification navigation if user launched from closed tray while authenticating
+  React.useEffect(() => {
+    if (loading || !user) return;
+    try {
+      const pendingUrl = sessionStorage.getItem('daily_ledger_pending_notif_url');
+      if (pendingUrl) {
+        sessionStorage.removeItem('daily_ledger_pending_notif_url');
+        navigate(pendingUrl);
+      }
+    } catch {}
+  }, [loading, user, navigate]);
 
   React.useEffect(() => {
     if (!user) return;
@@ -216,6 +268,7 @@ function AppContent() {
           <Route path="/tasks" element={<ProductivityPage />} />
           <Route path="/reports" element={<Navigate to="/ai" replace />} />
           <Route path="/ai" element={<AiPage />} />
+          <Route path="/notifications" element={<NotificationsPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/developer" element={<DeveloperPage />} />
           {user?.role === 'admin' && <Route path="/admin" element={<AdminPage />} />}
@@ -382,6 +435,21 @@ function AppContent() {
               )}
 
               <div className="mobile-drawer-section-title" style={{ marginTop: '16px' }}>More Navigation</div>
+
+              <NavLink
+                to="/notifications"
+                className={({ isActive }) => `mobile-drawer-link ${isActive ? 'active' : ''}`}
+                onClick={() => setMobileMenuOpen(false)}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                  <Bell size={20} strokeWidth={ICON_STROKE} color="#38bdf8" aria-hidden="true" />
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>Notification Center</div>
+                    <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>Smart alerts & history</div>
+                  </div>
+                </div>
+                <ChevronRight size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              </NavLink>
 
               <NavLink
                 to="/developer"

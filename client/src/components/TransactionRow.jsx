@@ -48,11 +48,14 @@ export const getTransactionTime = (tx) => {
 /**
  * Shared bKash-style expense transaction row with Lucide icons.
  */
-export default function TransactionRow({ item, fmt, onEdit, onDelete }) {
+export default function TransactionRow({ item, fmt, onEdit, onDelete, highlighted = false }) {
   const txTime = getTransactionTime(item);
 
   return (
-    <div className="bkash-tx-row">
+    <div
+      className={`bkash-tx-row ${highlighted ? 'tx-row-highlighted' : ''}`}
+      data-tx-id={item.localId}
+    >
       <div className="bkash-tx-left">
         <CategoryIcon category={item.category} size={20} />
         <div className="bkash-tx-details">

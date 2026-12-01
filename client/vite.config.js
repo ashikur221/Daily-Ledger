@@ -18,6 +18,7 @@ export default defineConfig({
         'ledger-icon.png',
         'developer.jpg',
         'icons.svg',
+        'sw-notifications.js',
       ],
       manifest: {
         name: 'Daily Ledger',
@@ -57,6 +58,7 @@ export default defineConfig({
         ],
       },
       workbox: {
+        importScripts: ['/sw-notifications.js'],
         globPatterns: ['**/*.{js,css,html,ico,png,svg,json,jpg,jpeg,webp}'],
         navigateFallback: '/index.html',
         cleanupOutdatedCaches: true,
