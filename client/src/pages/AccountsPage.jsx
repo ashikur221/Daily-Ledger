@@ -1419,7 +1419,7 @@ export default function AccountsPage() {
                   type="button"
                   onClick={() =>
                     navigate(
-                      `/productivity?tab=vault&search=${encodeURIComponent(
+                      `/vault?search=${encodeURIComponent(
                         selectedStatementAccount.name
                       )}`
                     )

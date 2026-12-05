@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { NavLink, useSearchParams } from 'react-router-dom';
 import { v4 as uuidv4 } from 'uuid';
 import {
   Check,
@@ -23,15 +23,18 @@ import { queueSync, pullDeltaChanges } from '../services/syncService';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
+import { useVaultSession } from '../context/VaultSessionContext';
 import { encryptSecret, decryptSecret } from '../utils/cryptoVault';
 
-export default function ProductivityPage() {
+export default function ProductivityPage({ section = '' }) {
   const { isOnline, refreshPendingCount } = useAuth();
   const toast = useToast();
   const { confirm } = useConfirm();
+  const vaultSession = useVaultSession();
 
   const [searchParams] = useSearchParams();
-  const [activeTab, setActiveTab] = useState(() => searchParams.get('tab') || 'todos');
+  const initialParamTab = searchParams.get('tab') || 'todos';
+  const activeTab = section === 'vault' ? 'vault' : section === 'todos' ? 'todos' : initialParamTab;
 
   // --- 1. To-Do State ---
   const [todos, setTodos] = useState([]);
@@ -40,14 +43,31 @@ export default function ProductivityPage() {
   const [todoFilter, setTodoFilter] = useState('active'); // 'active' | 'completed'
   const [showAddTodoModal, setShowAddTodoModal] = useState(false);
 
-  // --- 2. Vault (Bank & bKash Security) State ---
+  // --- 2. Vault (Bank & bKash Security) State (persisted in-memory across route changes via VaultSessionContext) ---
   const [vaultItems, setVaultItems] = useState([]);
-  const [masterPin, setMasterPin] = useState('');
-  const [isVaultUnlocked, setIsVaultUnlocked] = useState(false);
-  const [unlockedSecrets, setUnlockedSecrets] = useState({}); // localId -> decrypted object
-  const [visiblePins, setVisiblePins] = useState({}); // localId -> boolean
+  const [localMasterPin, setLocalMasterPin] = useState('');
+  const [localIsVaultUnlocked, setLocalIsVaultUnlocked] = useState(false);
+  const [localUnlockedSecrets, setLocalUnlockedSecrets] = useState({});
+  const [localVisiblePins, setLocalVisiblePins] = useState({});
+
+  const masterPin = vaultSession ? vaultSession.masterPin : localMasterPin;
+  const setMasterPin = vaultSession ? vaultSession.setMasterPin : setLocalMasterPin;
+  const isVaultUnlocked = vaultSession ? vaultSession.isVaultUnlocked : localIsVaultUnlocked;
+  const setIsVaultUnlocked = vaultSession ? vaultSession.setIsVaultUnlocked : setLocalIsVaultUnlocked;
+  const unlockedSecrets = vaultSession ? vaultSession.unlockedSecrets : localUnlockedSecrets;
+  const setUnlockedSecrets = vaultSession ? vaultSession.setUnlockedSecrets : setLocalUnlockedSecrets;
+  const visiblePins = vaultSession ? vaultSession.visiblePins : localVisiblePins;
+  const setVisiblePins = vaultSession ? vaultSession.setVisiblePins : setLocalVisiblePins;
+
   const [vaultSearchQuery, setVaultSearchQuery] = useState(() => searchParams.get('search') || '');
   const [vaultCategoryFilter, setVaultCategoryFilter] = useState('all');
+
+  useEffect(() => {
+    const searchParam = searchParams.get('search');
+    if (searchParam !== null) {
+      setVaultSearchQuery(searchParam);
+    }
+  }, [searchParams]);
 
   // Form for new Bank / bKash secret
   const [vaultForm, setVaultForm] = useState({
@@ -383,37 +403,35 @@ export default function ProductivityPage() {
   return (
     <div className="pv-page-wrap">
       
-      {/* 1. Header with Segmented Tab Switcher */}
+      {/* 1. Header with Route Navigation Switcher (/tasks <-> /vault) */}
       <div className="pv-header-row">
         <div>
-          <h1 className="pv-title">Daily Tasks &amp; Secure Vault</h1>
+          <h1 className="pv-title">
+            {activeTab === 'vault' ? 'Encrypted Bank & MFS Vault' : 'Daily Financial Tasks'}
+          </h1>
           <p className="pv-subtitle">
-            Daily to-do management and client-side encrypted password keeper for banks &amp; MFS.
+            {activeTab === 'vault'
+              ? 'Client-side AES-256 encrypted password keeper for banks, cards & mobile wallets.'
+              : 'Daily to-do management for bills, cash transfers, and financial chores.'}
           </p>
         </div>
 
-        {/* Segmented Tab Toggle */}
-        <div className="pv-tabs-bar" role="tablist" aria-label="Workspace Sections">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'todos'}
-            onClick={() => setActiveTab('todos')}
+        {/* Route-backed Segmented Navigation */}
+        <div className="pv-tabs-bar" role="navigation" aria-label="Workspace Sections">
+          <NavLink
+            to="/tasks"
             className={`pv-tab-btn ${activeTab === 'todos' ? 'active-tasks' : ''}`}
           >
             <Check size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
             <span>Daily Tasks ({todos.filter((t) => !t.data?.completed).length})</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'vault'}
-            onClick={() => setActiveTab('vault')}
+          </NavLink>
+          <NavLink
+            to="/vault"
             className={`pv-tab-btn ${activeTab === 'vault' ? 'active-vault' : ''}`}
           >
             <Lock size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
             <span>Bank &amp; bKash Vault</span>
-          </button>
+          </NavLink>
         </div>
       </div>
 
@@ -543,9 +561,13 @@ export default function ProductivityPage() {
             {isVaultUnlocked && (
               <button
                 onClick={() => {
-                  setIsVaultUnlocked(false);
-                  setUnlockedSecrets({});
-                  setMasterPin('');
+                  if (vaultSession) {
+                    vaultSession.lockVault();
+                  } else {
+                    setIsVaultUnlocked(false);
+                    setUnlockedSecrets({});
+                    setMasterPin('');
+                  }
                   setVaultSearchQuery('');
                   setVaultCategoryFilter('all');
                   toast.info('Vault Locked');

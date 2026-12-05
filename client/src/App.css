@@ -14,6 +14,11 @@
   --neon-indigo: #5145e5;
   --neon-purple: #c084fc;
   --action-gradient: linear-gradient(105deg, #5145e5, #278bfa, #06b6d4);
+  --motion-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --motion-duration-exit: 90ms;
+  --motion-duration-enter: 210ms;
+  --motion-duration-nav: 220ms;
 }
 
 * {
@@ -158,7 +163,9 @@ html, body {
 
 /* Desktop & Tablet Navigation Tabs matching Screenshot */
 .desktop-nav {
+  position: relative;
   display: flex;
+  align-items: center;
   gap: 4px;
   overflow-x: auto;
   background: #0d1219;
@@ -166,9 +173,42 @@ html, body {
   border-radius: 14px;
   padding: 4px;
   margin-bottom: 24px;
+  scrollbar-width: none;
+}
+
+.desktop-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.nav-active-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 10px;
+  background: linear-gradient(180deg, #ffffff 0%, #f1f5f9 100%);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.14);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  transition:
+    transform var(--motion-duration-nav) var(--motion-ease-out),
+    width var(--motion-duration-nav) var(--motion-ease-out),
+    opacity 140ms ease,
+    background var(--motion-duration-nav) ease;
+}
+
+.nav-active-pill.visible {
+  opacity: 1;
+}
+
+.nav-active-pill.is-ai {
+  background: linear-gradient(105deg, #5145e5 0%, #278bfa 100%);
+  box-shadow: 0 4px 14px rgba(39, 139, 250, 0.32);
 }
 
 .nav-btn {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -179,21 +219,69 @@ html, body {
   font-weight: 600;
   text-decoration: none;
   white-space: nowrap;
-  transition: all 0.15s ease;
+  transition:
+    color 160ms ease,
+    background-color 160ms ease,
+    border-color 160ms ease,
+    transform 120ms var(--motion-ease-out);
   background: transparent;
-  border: none;
+  border: 1px solid transparent;
   cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .nav-btn:hover {
-  color: #f1f5f9;
+  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.nav-btn:active {
+  transform: scale(0.97);
+}
+
+.nav-btn:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
 }
 
 .nav-btn.active {
-  background: #ffffff;
+  background: transparent;
   color: #0f172a !important;
   font-weight: 700;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+}
+
+.nav-btn.active:hover {
+  background: transparent;
+}
+
+.nav-btn-ai {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.07);
+  border-color: rgba(56, 189, 248, 0.28);
+  font-weight: 700;
+}
+
+.nav-btn-ai:hover {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.nav-btn-ai.active {
+  color: #ffffff !important;
+  border-color: transparent;
+}
+
+.nav-btn-admin {
+  color: #f87171;
+  font-weight: 700;
+}
+
+.nav-btn-admin:hover {
+  color: #fca5a5;
+}
+
+.nav-btn-admin.active {
+  color: #0f172a !important;
 }
 
 /* Balance Hero (Glowing Circle) */
@@ -1075,15 +1163,26 @@ html, body {
     line-height: 1.15;
     padding: 6px 0;
     border-radius: 8px;
+    border: 1px solid transparent;
     color: #cbd5e5;
     text-decoration: none;
     font-weight: 600;
+    transition:
+      background-color 180ms ease,
+      border-color 180ms ease,
+      color 180ms ease,
+      transform 120ms var(--motion-ease-out);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .mobile-bottom-nav a:active {
+    transform: scale(0.95);
   }
 
   .mobile-bottom-nav a.active {
     background: #242c4c;
     color: #ffffff !important;
-    border: 1px solid #6576ce;
+    border-color: #6576ce;
   }
 
   .mobile-bottom-nav .nav-icon {
@@ -3662,6 +3761,7 @@ html, body {
   cursor: pointer;
   background: transparent;
   color: #9ca3af;
+  text-decoration: none;
   transition: all 0.18s ease;
   display: inline-flex;
   align-items: center;
@@ -5004,6 +5104,130 @@ html, body {
   height: 100%;
   border-radius: 999px;
   background: linear-gradient(90deg, #5145e5 0%, #38bdf8 100%);
+}
+
+/* =====================================================================
+   GLOBAL FUTURISTIC PAGE TRANSITION SYSTEM
+   ===================================================================== */
+.main-content {
+  overflow-x: clip;
+}
+
+.page-transition-stage {
+  width: 100%;
+}
+
+/* Idle state has zero transform/will-change so fixed modals, popovers,
+   and Ledger AI's fixed bottom composer always anchor to the viewport. */
+.page-transition-stage.is-idle {
+  opacity: 1;
+  transform: none;
+}
+
+.page-transition-stage.is-exiting {
+  pointer-events: none;
+  will-change: opacity, transform;
+}
+
+.page-transition-stage.is-exiting.dir-forward {
+  animation: pageExitForward var(--motion-duration-exit) var(--motion-ease-exit) forwards;
+}
+
+.page-transition-stage.is-exiting.dir-backward {
+  animation: pageExitBackward var(--motion-duration-exit) var(--motion-ease-exit) forwards;
+}
+
+.page-transition-stage.is-entering {
+  will-change: opacity, transform;
+}
+
+.page-transition-stage.is-entering.dir-forward {
+  animation: pageEnterForward var(--motion-duration-enter) var(--motion-ease-out) both;
+}
+
+.page-transition-stage.is-entering.dir-backward {
+  animation: pageEnterBackward var(--motion-duration-enter) var(--motion-ease-out) both;
+}
+
+@keyframes pageExitForward {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-10px, 0, 0) scale(0.994);
+  }
+}
+
+@keyframes pageExitBackward {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(10px, 0, 0) scale(0.994);
+  }
+}
+
+@keyframes pageEnterForward {
+  from {
+    opacity: 0;
+    transform: translate3d(14px, 0, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes pageEnterBackward {
+  from {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* Mobile drawer links tactile feedback */
+.mobile-drawer-link {
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    transform 120ms var(--motion-ease-out);
+}
+
+.mobile-drawer-link:active {
+  transform: scale(0.98);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-transition-stage,
+  .page-transition-stage.is-exiting,
+  .page-transition-stage.is-entering {
+    animation: none !important;
+    transition: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+    will-change: auto !important;
+  }
+
+  .nav-active-pill,
+  .nav-btn,
+  .mobile-bottom-nav a,
+  .mobile-drawer-link,
+  .mobile-drawer-panel,
+  .mobile-drawer-overlay,
+  .modal,
+  .modal-content {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 
 

@@ -9,6 +9,7 @@ import {
   Wallet,
   CreditCard,
   Lock,
+  ListTodo,
   Sparkles,
   Shield,
   X,
@@ -19,9 +20,11 @@ import {
 } from 'lucide-react';
 import { ICON_STROKE } from './components/AppIcons';
 import ScrollToTop from './components/ScrollToTop';
+import PageTransition from './components/PageTransition';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider, useToast } from './context/ToastContext';
 import { ConfirmProvider } from './context/ConfirmContext';
+import { VaultSessionProvider } from './context/VaultSessionContext';
 import { syncTwoWay } from './services/syncService';
 import { checkAndDispatchDailyNotification } from './services/budgetNotificationService';
 import DashboardPage from './pages/DashboardPage';
@@ -50,6 +53,26 @@ try {
   fetch(`${apiUrl}/health`).catch(() => {});
 } catch {}
 
+function TasksOrLegacyVaultRoute() {
+  const { search } = useLocation();
+  const params = new URLSearchParams(search);
+  if (params.get('tab') === 'vault') {
+    params.delete('tab');
+    const nextSearch = params.toString();
+    return <Navigate to={`/vault${nextSearch ? `?${nextSearch}` : ''}`} replace />;
+  }
+  return <ProductivityPage section="todos" />;
+}
+
+function LegacyProductivityRedirect() {
+  const { search } = useLocation();
+  const params = new URLSearchParams(search);
+  const targetPath = params.get('tab') === 'vault' ? '/vault' : '/tasks';
+  params.delete('tab');
+  const nextSearch = params.toString();
+  return <Navigate to={`${targetPath}${nextSearch ? `?${nextSearch}` : ''}`} replace />;
+}
+
 function AppContent() {
   const { user, loading, isOnline, pendingSync, refreshPendingCount } = useAuth();
   const toast = useToast();
@@ -57,6 +80,71 @@ function AppContent() {
   const location = useLocation();
   const navigate = useNavigate();
   const isAiPage = location.pathname.startsWith('/ai') || location.pathname.startsWith('/reports');
+
+  const desktopNavRef = React.useRef(null);
+  const navMeasuredRef = React.useRef(false);
+  const [navIndicator, setNavIndicator] = React.useState({
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+    visible: false,
+    isAi: false,
+    animate: false,
+  });
+
+  React.useLayoutEffect(() => {
+    const navEl = desktopNavRef.current;
+    if (!navEl || !user) {
+      navMeasuredRef.current = false;
+      return;
+    }
+
+    const measure = () => {
+      const activeEl = navEl.querySelector('.nav-btn.active');
+      if (!activeEl) {
+        setNavIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+        return;
+      }
+      const shouldAnimate = navMeasuredRef.current;
+      navMeasuredRef.current = true;
+      setNavIndicator({
+        x: activeEl.offsetLeft,
+        y: activeEl.offsetTop,
+        width: activeEl.offsetWidth,
+        height: activeEl.offsetHeight,
+        visible: true,
+        isAi: activeEl.classList.contains('nav-btn-ai'),
+        animate: shouldAnimate,
+      });
+    };
+
+    measure();
+    const activeEl = navEl.querySelector('.nav-btn.active');
+    if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+      try {
+        const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        activeEl.scrollIntoView({
+          block: 'nearest',
+          inline: 'nearest',
+          behavior: reduced ? 'auto' : 'smooth',
+        });
+      } catch {}
+    }
+
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure);
+      ro.observe(navEl);
+    }
+    window.addEventListener('resize', measure);
+    document.fonts?.ready?.then(measure).catch(() => {});
+
+    return () => {
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [location.pathname, user]);
 
   // Deep-link handling for System Tray Notification clicks (SW postMessage & fallback Notification.onclick)
   React.useEffect(() => {
@@ -133,11 +221,15 @@ function AppContent() {
   if (!user) {
     return (
       <div className="auth-shell">
-        <Routes>
-          <Route path="/login" element={<LoginPage />} />
-          <Route path="/register" element={<RegisterPage />} />
-          <Route path="*" element={<Navigate to="/login" replace />} />
-        </Routes>
+        <PageTransition>
+          {(displayLocation) => (
+            <Routes location={displayLocation}>
+              <Route path="/login" element={<LoginPage />} />
+              <Route path="/register" element={<RegisterPage />} />
+              <Route path="*" element={<Navigate to="/login" replace />} />
+            </Routes>
+          )}
+        </PageTransition>
       </div>
     );
   }
@@ -203,7 +295,17 @@ function AppContent() {
       </header>
 
       {/* Main Desktop & Tablet Navigation */}
-      <nav className="desktop-nav" aria-label="Main navigation">
+      <nav className="desktop-nav" ref={desktopNavRef} aria-label="Main navigation">
+        <span
+          aria-hidden="true"
+          className={`nav-active-pill ${navIndicator.visible ? 'visible' : ''} ${navIndicator.isAi ? 'is-ai' : ''}`}
+          style={{
+            width: `${navIndicator.width}px`,
+            height: `${navIndicator.height}px`,
+            transform: `translate3d(${navIndicator.x}px, ${navIndicator.y}px, 0)`,
+            transition: navIndicator.animate ? undefined : 'none',
+          }}
+        />
         <NavLink to="/" end className={({ isActive }) => `nav-btn ${isActive ? 'active' : ''}`}>
           <LayoutDashboard size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
           <span>Overview</span>
@@ -225,18 +327,16 @@ function AppContent() {
           <span>Debts & Loans</span>
         </NavLink>
         <NavLink to="/tasks" className={({ isActive }) => `nav-btn ${isActive ? 'active' : ''}`}>
+          <ListTodo size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          <span>Tasks</span>
+        </NavLink>
+        <NavLink to="/vault" className={({ isActive }) => `nav-btn ${isActive ? 'active' : ''}`}>
           <Lock size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
-          <span>Vault & Tasks</span>
+          <span>Vault</span>
         </NavLink>
         <NavLink
           to="/ai"
-          className={({ isActive }) => `nav-btn ${isActive ? 'active' : ''}`}
-          style={({ isActive }) => ({
-            background: isActive ? 'linear-gradient(105deg, #5145e5 0%, #278bfa 100%)' : 'rgba(56, 189, 248, 0.08)',
-            color: isActive ? '#ffffff' : '#38bdf8',
-            border: '1px solid rgba(56, 189, 248, 0.35)',
-            fontWeight: 700,
-          })}
+          className={({ isActive }) => `nav-btn nav-btn-ai ${isActive ? 'active' : ''}`}
         >
           <Sparkles size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
           <span>Ledger AI</span>
@@ -244,11 +344,7 @@ function AppContent() {
         {user?.role === 'admin' && (
           <NavLink
             to="/admin"
-            className={({ isActive }) => `nav-btn ${isActive ? 'active' : ''}`}
-            style={({ isActive }) => ({
-              color: isActive ? '#38bdf8' : '#f87171',
-              fontWeight: 700,
-            })}
+            className={({ isActive }) => `nav-btn nav-btn-admin ${isActive ? 'active' : ''}`}
           >
             <Shield size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
             <span>Admin</span>
@@ -256,24 +352,30 @@ function AppContent() {
         )}
       </nav>
 
-      {/* Main Routed Content Area */}
+      {/* Main Routed Content Area with Global Page Transition */}
       <main className="main-content">
-        <Routes>
-          <Route path="/" element={<DashboardPage />} />
-          <Route path="/ledger" element={<LedgerPage />} />
-          <Route path="/transactions" element={<TransactionsPage />} />
-          <Route path="/deposits" element={<DepositsPage />} />
-          <Route path="/accounts" element={<AccountsPage />} />
-          <Route path="/tools" element={<ToolsPage />} />
-          <Route path="/tasks" element={<ProductivityPage />} />
-          <Route path="/reports" element={<Navigate to="/ai" replace />} />
-          <Route path="/ai" element={<AiPage />} />
-          <Route path="/notifications" element={<NotificationsPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="/developer" element={<DeveloperPage />} />
-          {user?.role === 'admin' && <Route path="/admin" element={<AdminPage />} />}
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
+        <PageTransition>
+          {(displayLocation) => (
+            <Routes location={displayLocation}>
+              <Route path="/" element={<DashboardPage />} />
+              <Route path="/ledger" element={<LedgerPage />} />
+              <Route path="/transactions" element={<TransactionsPage />} />
+              <Route path="/deposits" element={<DepositsPage />} />
+              <Route path="/accounts" element={<AccountsPage />} />
+              <Route path="/tools" element={<ToolsPage />} />
+              <Route path="/tasks" element={<TasksOrLegacyVaultRoute />} />
+              <Route path="/vault" element={<ProductivityPage section="vault" />} />
+              <Route path="/productivity" element={<LegacyProductivityRedirect />} />
+              <Route path="/reports" element={<Navigate to="/ai" replace />} />
+              <Route path="/ai" element={<AiPage />} />
+              <Route path="/notifications" element={<NotificationsPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="/developer" element={<DeveloperPage />} />
+              {user?.role === 'admin' && <Route path="/admin" element={<AdminPage />} />}
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          )}
+        </PageTransition>
       </main>
 
       {/* Global App Footer (hidden on Ledger AI for ChatGPT-style full-height chat) */}
@@ -398,17 +500,32 @@ function AppContent() {
               </NavLink>
 
               <div className="mobile-drawer-section-title" style={{ marginTop: '16px' }}>Productivity & Security</div>
-              
+
               <NavLink
                 to="/tasks"
                 className={({ isActive }) => `mobile-drawer-link ${isActive ? 'active' : ''}`}
                 onClick={() => setMobileMenuOpen(false)}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                  <Lock size={20} strokeWidth={ICON_STROKE} color="#94a3b8" aria-hidden="true" />
+                  <ListTodo size={20} strokeWidth={ICON_STROKE} color="#38bdf8" aria-hidden="true" />
                   <div>
-                    <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>Tasks & Secure Vault</div>
-                    <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>To-Do list & Bank/bKash password vault</div>
+                    <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>Daily Tasks</div>
+                    <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>To-Do checklist & bill reminders</div>
+                  </div>
+                </div>
+                <ChevronRight size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              </NavLink>
+
+              <NavLink
+                to="/vault"
+                className={({ isActive }) => `mobile-drawer-link ${isActive ? 'active' : ''}`}
+                onClick={() => setMobileMenuOpen(false)}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                  <Lock size={20} strokeWidth={ICON_STROKE} color="#fb7185" aria-hidden="true" />
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>Secure Vault</div>
+                    <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>Encrypted Bank & bKash password keeper</div>
                   </div>
                 </div>
                 <ChevronRight size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
@@ -491,11 +608,13 @@ function AppContent() {
 export default function App() {
   return (
     <BrowserRouter>
-      <ScrollToTop />
+      <ScrollToTop disabled />
       <ToastProvider>
         <ConfirmProvider>
           <AuthProvider>
-            <AppContent />
+            <VaultSessionProvider>
+              <AppContent />
+            </VaultSessionProvider>
           </AuthProvider>
         </ConfirmProvider>
       </ToastProvider>
