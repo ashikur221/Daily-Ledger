@@ -22,5 +22,8 @@
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.12.1",
     "uuid": "^14.0.3"
+  },
+  "devDependencies": {
+    "mongodb-memory-server": "^11.4.0"
   }
 }
