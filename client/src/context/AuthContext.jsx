@@ -1,6 +1,7 @@
 import { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import api, { setAccessToken, setOnTokenRefreshed, requestTokenRefresh } from '../services/api';
 import { syncTwoWay, initNetworkSync, getPendingCount, clearLocalUserData, flushSyncQueue } from '../services/syncService';
+import { saveOfflineVerifier, removeOfflineVerifier, verifyOfflinePassword } from '../utils/offlineAuth';
 import { useToast } from './ToastContext';
 
 const ACTIVE_USER_KEY = 'daily_ledger_active_user_id';
@@ -41,9 +42,11 @@ export const AuthProvider = ({ children }) => {
       } catch {}
     }
 
-    // If completely offline, keep storedUser and don't make network calls
+    // If completely offline, keep storedUser (without offline admin privileges) and don't make network calls
     if (!navigator.onLine) {
-      if (storedUser) setUser(storedUser);
+      if (storedUser) {
+        setUser({ ...storedUser, role: 'member' });
+      }
       setLoading(false);
       return;
     }
@@ -138,18 +141,11 @@ export const AuthProvider = ({ children }) => {
 
   const login = async (email, password, rememberMe = true) => {
     if (!navigator.onLine) {
-      const storedAuth = localStorage.getItem('daily_ledger_auth');
-      if (storedAuth) {
-        try {
-          const parsed = JSON.parse(storedAuth);
-          if (parsed.user && parsed.user.email?.toLowerCase() === email.trim().toLowerCase()) {
-            setUser(parsed.user);
-            toast.warning('Offline Mode: Signed in with cached credentials on this device.');
-            return parsed.user;
-          }
-        } catch {}
-      }
-      throw new Error('You are currently offline. Connect to the internet or sign in with your remembered account.');
+      const { user: verifiedUser } = await verifyOfflinePassword(email, password);
+      setAccessToken(null);
+      setUser(verifiedUser);
+      toast.warning('Offline Mode: Signed in locally. Cloud sync remains paused until online.');
+      return verifiedUser;
     }
 
     const { data } = await api.post('/auth/login', { email, password, rememberMe });
@@ -171,10 +167,16 @@ export const AuthProvider = ({ children }) => {
       if (data.refreshToken) {
         localStorage.setItem('daily_ledger_auth', JSON.stringify({ refreshToken: data.refreshToken, user: data.user }));
       }
+      try {
+        await saveOfflineVerifier(email, password, data.user);
+      } catch (verifierErr) {
+        console.error('Offline verifier generation failed:', verifierErr?.message || 'Unknown error');
+      }
     } else {
       localStorage.removeItem('daily_ledger_remember_me');
       localStorage.removeItem('daily_ledger_remembered_email');
       localStorage.removeItem('daily_ledger_auth');
+      removeOfflineVerifier(email);
     }
 
     // Two-way sync on login (force full pull if switching accounts)
