@@ -1,13 +1,15 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { getOfflineVerifier, LEGACY_OFFLINE_VERIFIER_MESSAGE } from '../utils/offlineAuth';
 
 export default function LoginPage() {
   const { login, isOnline } = useAuth();
   const toast = useToast();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const passwordInputRef = useRef(null);
 
   const [email, setEmail] = useState(searchParams.get('email') || localStorage.getItem('daily_ledger_remembered_email') || '');
   const [password, setPassword] = useState('');
@@ -23,7 +25,9 @@ export default function LoginPage() {
     fetch(`${apiUrl}/health`).catch(() => {});
   }, []);
 
+  const offlineVerifier = getOfflineVerifier();
   const cachedUser = (() => {
+    if (offlineVerifier?.user) return offlineVerifier.user;
     try {
       const stored = localStorage.getItem('daily_ledger_auth');
       return stored ? JSON.parse(stored).user : null;
@@ -32,17 +36,17 @@ export default function LoginPage() {
     }
   })();
 
-  const handleOfflineEnter = async () => {
-    if (!cachedUser) return;
-    try {
-      setLoading(true);
-      await login(cachedUser.email, '', true);
-      navigate('/');
-    } catch (err) {
-      toast.error(err.message || 'Could not resume offline session.');
-    } finally {
-      setLoading(false);
+  const handleOfflineEnter = () => {
+    if (!cachedUser?.email) return;
+    setEmail(cachedUser.email);
+    setPassword('');
+    if (!getOfflineVerifier(cachedUser.email)) {
+      setError(LEGACY_OFFLINE_VERIFIER_MESSAGE);
+      return;
     }
+    setError('');
+    passwordInputRef.current?.focus();
+    toast.info('Email pre-filled. Enter your password to sign in offline.');
   };
 
   const handleSubmit = async (e) => {
@@ -55,7 +59,7 @@ export default function LoginPage() {
       setError('Please enter your email address');
       return;
     }
-    if (!password && isOnline) {
+    if (!password) {
       setError('Please enter your password');
       return;
     }
@@ -142,7 +146,7 @@ export default function LoginPage() {
                   textAlign: 'center',
                 }}
               >
-                Continue as {cachedUser.name || cachedUser.email} (Offline)
+                Use {cachedUser.name || cachedUser.email} — Enter Password
               </button>
             )}
           </div>
@@ -183,6 +187,7 @@ export default function LoginPage() {
             </div>
             <div className="auth-input-wrap">
               <input
+                ref={passwordInputRef}
                 id="login-password"
                 type={showPassword ? 'text' : 'password'}
                 className="auth-input"
