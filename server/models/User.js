@@ -1,6 +1,20 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 
+const sessionSchema = new mongoose.Schema(
+  {
+    fid: { type: String, required: true },
+    tokenHash: { type: String, required: true },
+    prevTokenHash: { type: String, default: null },
+    graceEncRt: { type: String, default: null },
+    graceExpiresAt: { type: Date, default: null },
+    rm: { type: Boolean, default: true },
+    updatedAt: { type: Date, default: Date.now },
+    expiresAt: { type: Date, required: true },
+  },
+  { _id: false }
+);
+
 const userSchema = new mongoose.Schema(
   {
     name: {
@@ -50,6 +64,10 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    sessions: {
+      type: [sessionSchema],
+      default: [],
+    },
     lastLoginAt: {
       type: Date,
       default: null,
@@ -80,6 +98,7 @@ const SENSITIVE_USER_FIELDS = [
   'refreshTokens',
   'previousRefreshToken',
   'refreshTokenUpdatedAt',
+  'sessions',
   'inviteToken',
 ];
 
