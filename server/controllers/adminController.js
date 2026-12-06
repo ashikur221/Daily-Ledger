@@ -43,7 +43,7 @@ const createInvite = async (req, res) => {
 const getUsers = async (req, res) => {
   try {
     const users = await User.find()
-      .select('-refreshToken -inviteToken')
+      .select('-refreshToken -refreshTokens -previousRefreshToken -refreshTokenUpdatedAt -inviteToken')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -107,7 +107,7 @@ const getUsers = async (req, res) => {
           isActive: u.isActive,
           createdAt: u.createdAt,
           lastLoginAt: u.lastLoginAt,
-          passwordStatus: 'Encrypted (bcrypt hash: ' + (u.passwordHash ? u.passwordHash.substring(0, 16) + '...' : 'None') + ')',
+          passwordStatus: u.passwordHash ? 'Configured (bcrypt)' : 'None',
           summary: {
             cashInHand,
             bankBalances,
