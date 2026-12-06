@@ -7,6 +7,7 @@ const rateLimit = require('express-rate-limit');
 
 const connectDB = require('./config/db');
 const bootstrapAdmin = require('./config/bootstrap');
+const { parseAllowedOrigins, createCorsOptions, configureTrustProxy } = require('./config/corsAndProxy');
 const authRoutes = require('./routes/auth');
 const transactionRoutes = require('./routes/transactions');
 const accountRoutes = require('./routes/accounts');
@@ -24,16 +25,15 @@ const startServer = async () => {
 };
 startServer();
 
+// Trust Render's single-hop load balancer in production only (before rate limiters & routes)
+configureTrustProxy(app, process.env.NODE_ENV);
+
 // Security middleware
 app.use(helmet());
 
-// CORS — allow the React client
-app.use(
-  cors({
-    origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
-    credentials: true, // allow cookies (refresh token)
-  })
-);
+// CORS — exact-origin allowlist with credentials
+const allowedOrigins = parseAllowedOrigins(process.env.CLIENT_ORIGIN, process.env.NODE_ENV);
+app.use(cors(createCorsOptions(allowedOrigins)));
 
 // Body parsers
 app.use(express.json({ limit: '5mb' })); // 5mb for receipt images
