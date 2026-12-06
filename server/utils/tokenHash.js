@@ -124,10 +124,20 @@ function decryptGraceToken(payload, aadContext, key) {
 
 /**
  * Parse and validate the static legacy refresh-token migration cutoff timestamp.
+ * In production, LEGACY_REFRESH_CUTOFF_ISO must be explicitly configured.
  */
-function getLegacyCutoffMs(rawIso = process.env.LEGACY_REFRESH_CUTOFF_ISO) {
-  const value = typeof rawIso === 'string' && rawIso.trim() ? rawIso.trim() : DEFAULT_LEGACY_CUTOFF_ISO;
-  const ms = Date.parse(value);
+function getLegacyCutoffMs(
+  rawIso = process.env.LEGACY_REFRESH_CUTOFF_ISO,
+  nodeEnv = process.env.NODE_ENV
+) {
+  const trimmed = typeof rawIso === 'string' ? rawIso.trim() : '';
+  if (!trimmed) {
+    if (nodeEnv === 'production') {
+      throw new Error('LEGACY_REFRESH_CUTOFF_ISO must be explicitly configured in production');
+    }
+    return Date.parse(DEFAULT_LEGACY_CUTOFF_ISO);
+  }
+  const ms = Date.parse(trimmed);
   if (!Number.isFinite(ms)) {
     throw new Error('Invalid LEGACY_REFRESH_CUTOFF_ISO timestamp');
   }

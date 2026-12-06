@@ -65,10 +65,15 @@ test('resolveGraceWrappingKey prefers REFRESH_GRACE_ENCRYPTION_KEY and rejects i
   assert.throws(() => resolveGraceWrappingKey({}), /Missing/);
 });
 
-test('getLegacyCutoffMs uses static default and rejects invalid timestamps', () => {
-  assert.equal(getLegacyCutoffMs(undefined), Date.parse(DEFAULT_LEGACY_CUTOFF_ISO));
-  assert.equal(getLegacyCutoffMs('2026-12-10T12:00:00.000Z'), Date.parse('2026-12-10T12:00:00.000Z'));
-  assert.throws(() => getLegacyCutoffMs('not-a-valid-date'), /Invalid LEGACY_REFRESH_CUTOFF_ISO/);
+test('getLegacyCutoffMs enforces explicit config in production and deterministic default in dev/test', () => {
+  assert.equal(getLegacyCutoffMs(undefined, 'development'), Date.parse(DEFAULT_LEGACY_CUTOFF_ISO));
+  assert.equal(
+    getLegacyCutoffMs('2026-12-10T12:00:00.000Z', 'production'),
+    Date.parse('2026-12-10T12:00:00.000Z')
+  );
+  assert.throws(() => getLegacyCutoffMs(undefined, 'production'), /explicitly configured in production/);
+  assert.throws(() => getLegacyCutoffMs('   ', 'production'), /explicitly configured in production/);
+  assert.throws(() => getLegacyCutoffMs('not-a-valid-date', 'production'), /Invalid LEGACY_REFRESH_CUTOFF_ISO/);
 });
 
 test('User sessions schema validates required fields', () => {

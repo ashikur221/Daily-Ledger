@@ -1,6 +1,53 @@
 const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
 const User = require('../models/User');
+const {
+  hashToken,
+  resolveGraceWrappingKey,
+  encryptGraceToken,
+  decryptGraceToken,
+  getLegacyCutoffMs,
+} = require('../utils/tokenHash');
+
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const NINETY_DAYS_MS = 90 * ONE_DAY_MS;
+const GRACE_TTL_MS = 60 * 1000;
+
+function computeSessionExpiresAt(rememberMe, nowMs = Date.now()) {
+  return new Date(nowMs + (rememberMe ? NINETY_DAYS_MS : ONE_DAY_MS));
+}
+
+function inferLegacyRememberMe(decoded) {
+  if (typeof decoded?.rm === 'boolean') return decoded.rm;
+  const iat = Number(decoded?.iat);
+  const exp = Number(decoded?.exp);
+  if (!Number.isFinite(iat) || !Number.isFinite(exp)) return null;
+  const ttlSec = exp - iat;
+  if (ttlSec >= 86100 && ttlSec <= 86700) return false;
+  if (ttlSec >= 7775700 && ttlSec <= 7776300) return true;
+  return null;
+}
+
+async function insertSessionAtomically(userId, newSession, extraSet = {}, now = new Date()) {
+  await User.updateOne(
+    { _id: userId },
+    { $pull: { sessions: { expiresAt: { $lte: now } } } }
+  );
+
+  const updateOp = { $push: { sessions: newSession } };
+  if (Object.keys(extraSet).length > 0) {
+    updateOp.$set = extraSet;
+  }
+
+  return User.findOneAndUpdate(
+    {
+      _id: userId,
+      $expr: { $lt: [{ $size: { $ifNull: ['$sessions', []] } }, 10] },
+    },
+    updateOp,
+    { new: true }
+  );
+}
 
 // Generate access + refresh tokens
 const generateTokens = (userId, rememberMe = true) => {
@@ -51,14 +98,34 @@ const register = async (req, res) => {
     invitee.inviteToken = null;
     await invitee.save();
 
-    const { accessToken, refreshToken } = generateTokens(invitee._id);
-    invitee.refreshToken = refreshToken;
-    invitee.refreshTokens = [refreshToken];
-    invitee.lastLoginAt = new Date();
-    await invitee.save();
+    const { accessToken, refreshToken } = generateTokens(invitee._id, true);
+    const now = new Date();
+    const newSession = {
+      fid: uuidv4(),
+      tokenHash: hashToken(refreshToken),
+      prevTokenHash: null,
+      graceEncRt: null,
+      graceExpiresAt: null,
+      rm: true,
+      updatedAt: now,
+      expiresAt: computeSessionExpiresAt(true, now.getTime()),
+    };
+
+    const updatedInvitee = await insertSessionAtomically(
+      invitee._id,
+      newSession,
+      { lastLoginAt: now },
+      now
+    );
+    if (!updatedInvitee) {
+      return res.status(409).json({
+        message: 'Maximum active sessions (10) reached. Please sign out from another device first.',
+        code: 'MAX_SESSIONS_REACHED',
+      });
+    }
 
     setRefreshCookie(res, refreshToken);
-    res.status(201).json({ accessToken, user: invitee });
+    res.status(201).json({ accessToken, user: updatedInvitee });
   } catch (err) {
     console.error('Register error:', err);
     res.status(500).json({ message: 'Server error during registration' });
@@ -102,15 +169,34 @@ const login = async (req, res) => {
     }
 
     const { accessToken, refreshToken } = generateTokens(user._id, rememberMe);
-    user.refreshToken = refreshToken;
-    const existingTokens = Array.isArray(user.refreshTokens) ? user.refreshTokens : [];
-    user.refreshTokens = [...existingTokens.filter((t) => t && t !== refreshToken), refreshToken].slice(-10);
-    user.lastLoginAt = new Date();
-    await user.save();
+    const now = new Date();
+    const newSession = {
+      fid: uuidv4(),
+      tokenHash: hashToken(refreshToken),
+      prevTokenHash: null,
+      graceEncRt: null,
+      graceExpiresAt: null,
+      rm: Boolean(rememberMe),
+      updatedAt: now,
+      expiresAt: computeSessionExpiresAt(Boolean(rememberMe), now.getTime()),
+    };
+
+    const updatedUser = await insertSessionAtomically(
+      user._id,
+      newSession,
+      { lastLoginAt: now },
+      now
+    );
+    if (!updatedUser) {
+      return res.status(409).json({
+        message: 'Maximum active sessions (10) reached. Please sign out from another device first.',
+        code: 'MAX_SESSIONS_REACHED',
+      });
+    }
 
     setRefreshCookie(res, refreshToken, rememberMe);
     console.log(`[AUTH] Login successful for: "${cleanEmail}"`);
-    res.json({ accessToken, refreshToken, user });
+    res.json({ accessToken, refreshToken, user: updatedUser });
   } catch (err) {
     console.error('Login error:', err);
     res.status(500).json({ message: 'Server error during login' });
@@ -130,29 +216,139 @@ const refreshAccessToken = async (req, res) => {
       return res.status(401).json({ message: 'User not found' });
     }
 
-    const isCurrentToken = user.refreshToken === token;
-    const isInDeviceList = Array.isArray(user.refreshTokens) && user.refreshTokens.includes(token);
-    const isRecentPrevious =
-      user.previousRefreshToken === token &&
-      Date.now() - new Date(user.refreshTokenUpdatedAt || 0).getTime() < 60000;
+    const now = new Date();
+    const tokenHash = hashToken(token);
+    const sessions = Array.isArray(user.sessions) ? user.sessions : [];
 
-    if (!isCurrentToken && !isInDeviceList && !isRecentPrevious) {
+    // 1. Check active hashed session
+    const activeSession = sessions.find(
+      (s) => s.tokenHash === tokenHash && (!s.expiresAt || new Date(s.expiresAt) > now)
+    );
+    if (activeSession) {
+      const { accessToken } = generateTokens(user._id, Boolean(activeSession.rm));
+      setRefreshCookie(res, token, Boolean(activeSession.rm));
+      return res.json({ accessToken, refreshToken: token, user });
+    }
+
+    // 2. Check idempotent grace-window recovery (concurrent migration loser)
+    const graceSession = sessions.find(
+      (s) =>
+        s.prevTokenHash === tokenHash &&
+        s.graceEncRt &&
+        s.graceExpiresAt &&
+        new Date(s.graceExpiresAt) > now
+    );
+    if (graceSession) {
+      const wrappingKey = resolveGraceWrappingKey();
+      const recoveredRt = decryptGraceToken(
+        graceSession.graceEncRt,
+        { userId: user._id, fid: graceSession.fid, prevTokenHash: tokenHash },
+        wrappingKey
+      );
+      const { accessToken } = generateTokens(user._id, Boolean(graceSession.rm));
+      setRefreshCookie(res, recoveredRt, Boolean(graceSession.rm));
+      return res.json({ accessToken, refreshToken: recoveredRt, user });
+    }
+
+    // 3. Legacy plaintext token migration
+    const isLegacyCurrent = user.refreshToken === token;
+    const isLegacyInList = Array.isArray(user.refreshTokens) && user.refreshTokens.includes(token);
+    const isLegacyRecentPrev =
+      user.previousRefreshToken === token &&
+      Date.now() - new Date(user.refreshTokenUpdatedAt || 0).getTime() < GRACE_TTL_MS;
+
+    if (!isLegacyCurrent && !isLegacyInList && !isLegacyRecentPrev) {
       return res.status(401).json({ message: 'Invalid refresh token' });
     }
 
-    const { accessToken, refreshToken } = generateTokens(user._id, true);
-    user.previousRefreshToken = user.refreshToken;
-    user.refreshToken = refreshToken;
-    const existingTokens = Array.isArray(user.refreshTokens) ? user.refreshTokens : [];
-    user.refreshTokens = [
-      ...existingTokens.filter((t) => t && t !== token && t !== refreshToken),
-      refreshToken,
-    ].slice(-10);
-    user.refreshTokenUpdatedAt = new Date();
-    await user.save();
+    const cutoffMs = getLegacyCutoffMs();
+    if (Number(decoded.iat) * 1000 > cutoffMs) {
+      return res.status(401).json({ message: 'Legacy refresh token rejected after migration cutoff' });
+    }
 
-    setRefreshCookie(res, refreshToken, true);
-    res.json({ accessToken, refreshToken, user });
+    const rememberMe = inferLegacyRememberMe(decoded);
+    if (rememberMe === null) {
+      return res.status(401).json({ message: 'Invalid legacy refresh token lifetime' });
+    }
+
+    const legacyFid = `legacy-${tokenHash.slice(0, 24)}`;
+    const { accessToken, refreshToken: newRefreshToken } = generateTokens(user._id, rememberMe);
+    const newHash = hashToken(newRefreshToken);
+    const wrappingKey = resolveGraceWrappingKey();
+    const graceEncRt = encryptGraceToken(
+      newRefreshToken,
+      { userId: user._id, fid: legacyFid, prevTokenHash: tokenHash },
+      wrappingKey
+    );
+
+    const newSession = {
+      fid: legacyFid,
+      tokenHash: newHash,
+      prevTokenHash: tokenHash,
+      graceEncRt,
+      graceExpiresAt: new Date(now.getTime() + GRACE_TTL_MS),
+      rm: rememberMe,
+      updatedAt: now,
+      expiresAt: computeSessionExpiresAt(rememberMe, now.getTime()),
+    };
+
+    await User.updateOne(
+      { _id: user._id },
+      { $pull: { sessions: { expiresAt: { $lte: now } } } }
+    );
+
+    const migrateUpdate = {
+      $pull: { refreshTokens: token },
+      $push: { sessions: newSession },
+    };
+    if (isLegacyCurrent) {
+      migrateUpdate.$set = { refreshToken: null };
+    }
+
+    const migratedUser = await User.findOneAndUpdate(
+      {
+        _id: user._id,
+        $or: [
+          { refreshToken: token },
+          { refreshTokens: token },
+          { previousRefreshToken: token },
+        ],
+        $expr: { $lt: [{ $size: { $ifNull: ['$sessions', []] } }, 10] },
+      },
+      migrateUpdate,
+      { new: true }
+    );
+
+    if (!migratedUser) {
+      const freshUser = await User.findById(user._id);
+      const existingMigrated = (freshUser?.sessions || []).find(
+        (s) =>
+          s.fid === legacyFid &&
+          s.prevTokenHash === tokenHash &&
+          s.graceEncRt &&
+          s.graceExpiresAt &&
+          new Date(s.graceExpiresAt) > now
+      );
+      if (existingMigrated) {
+        const recoveredRt = decryptGraceToken(
+          existingMigrated.graceEncRt,
+          { userId: user._id, fid: legacyFid, prevTokenHash: tokenHash },
+          wrappingKey
+        );
+        setRefreshCookie(res, recoveredRt, Boolean(existingMigrated.rm));
+        return res.json({ accessToken, refreshToken: recoveredRt, user: freshUser });
+      }
+      if ((freshUser?.sessions || []).length >= 10) {
+        return res.status(409).json({
+          message: 'Maximum active sessions (10) reached. Please sign out from another device first.',
+          code: 'MAX_SESSIONS_REACHED',
+        });
+      }
+      return res.status(401).json({ message: 'Invalid refresh token' });
+    }
+
+    setRefreshCookie(res, newRefreshToken, rememberMe);
+    res.json({ accessToken, refreshToken: newRefreshToken, user: migratedUser });
   } catch (err) {
     res.status(401).json({ message: 'Refresh token expired or invalid' });
   }
