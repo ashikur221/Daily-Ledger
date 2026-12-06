@@ -14,7 +14,7 @@ const protect = async (req, res, next) => {
 
     // Attach user to request (exclude all sensitive auth fields)
     const user = await User.findById(decoded.id).select(
-      '-passwordHash -refreshToken -refreshTokens -previousRefreshToken -refreshTokenUpdatedAt -inviteToken'
+      '-passwordHash -refreshToken -refreshTokens -previousRefreshToken -refreshTokenUpdatedAt -sessions -inviteToken'
     );
     if (!user || !user.isActive) {
       return res.status(401).json({ message: 'User not found or deactivated' });

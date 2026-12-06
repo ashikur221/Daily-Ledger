@@ -43,7 +43,7 @@ const createInvite = async (req, res) => {
 const getUsers = async (req, res) => {
   try {
     const users = await User.find()
-      .select('-refreshToken -refreshTokens -previousRefreshToken -refreshTokenUpdatedAt -inviteToken')
+      .select('-refreshToken -refreshTokens -previousRefreshToken -refreshTokenUpdatedAt -sessions -inviteToken')
       .sort({ createdAt: -1 })
       .lean();
 

@@ -16,6 +16,7 @@ const SENSITIVE_FIELDS = [
   'refreshTokens',
   'previousRefreshToken',
   'refreshTokenUpdatedAt',
+  'sessions',
   'inviteToken',
 ];
 
@@ -40,6 +41,18 @@ test('User.toJSON() strips all sensitive fields while preserving internal doc pr
     refreshTokens: ['rt-1', 'rt-current'],
     previousRefreshToken: 'rt-prev',
     refreshTokenUpdatedAt: new Date('2026-12-06T00:00:00Z'),
+    sessions: [
+      {
+        fid: 'fid-1',
+        tokenHash: 'hash-1',
+        prevTokenHash: 'prev-1',
+        graceEncRt: 'iv:tag:ct',
+        graceExpiresAt: new Date('2026-12-06T00:01:00Z'),
+        rm: true,
+        updatedAt: new Date('2026-12-06T00:00:00Z'),
+        expiresAt: new Date('2027-03-06T00:00:00Z'),
+      },
+    ],
   });
 
   // Internal properties remain accessible for auth/rotation
