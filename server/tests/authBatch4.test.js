@@ -167,6 +167,30 @@ test('replay detection: inside grace recovers, outside grace revokes only matchi
     await refreshAccessToken({ cookies: { refreshToken: oldRt } }, replayRes);
     assert.equal(replayRes.statusCode, 401);
     assert.deepEqual(dbUser.sessions.map((s) => s.fid), ['fid-2']);
+
+    // 4. Concurrent race: if fid-2 already rotated to rt3 before replay $pull runs, $pull must NOT revoke fid-2
+    dbUser.sessions.push({
+      fid: 'fid-race',
+      tokenHash: hashToken('rt-race-2'),
+      prevTokenHash: hashToken(oldRt),
+      graceExpiresAt: null, // missing graceExpiresAt boundary
+      rm: true,
+      expiresAt: new Date(Date.now() + 90 * 86400 * 1000),
+    });
+    // Simulate concurrent rotation updating prevTokenHash before updateOne executes
+    const origUpdateOneInner = User.updateOne;
+    User.updateOne = async (filter, update) => {
+      const target = dbUser.sessions.find((s) => s.fid === 'fid-race');
+      target.prevTokenHash = hashToken('rt-race-2');
+      target.tokenHash = hashToken('rt-race-3');
+      target.graceExpiresAt = new Date(Date.now() + 60000);
+      return origUpdateOneInner(filter, update);
+    };
+    const raceRes = makeRes();
+    await refreshAccessToken({ cookies: { refreshToken: oldRt } }, raceRes);
+    assert.equal(raceRes.statusCode, 401);
+    assert.ok(dbUser.sessions.some((s) => s.fid === 'fid-race'), 'Newly rotated session must NOT be revoked');
+    User.updateOne = origUpdateOneInner;
   } finally {
     User.findById = origFindById;
     User.updateOne = origUpdateOne;
