@@ -55,7 +55,7 @@ const generateTokens = (userId, rememberMe = true) => {
     expiresIn: process.env.JWT_ACCESS_EXPIRES || '15m',
   });
   const refreshExpires = rememberMe ? (process.env.JWT_REFRESH_EXPIRES || '90d') : '1d';
-  const refreshToken = jwt.sign({ id: userId }, process.env.JWT_REFRESH_SECRET, {
+  const refreshToken = jwt.sign({ id: userId, jti: uuidv4() }, process.env.JWT_REFRESH_SECRET, {
     expiresIn: refreshExpires,
   });
   return { accessToken, refreshToken };
@@ -220,14 +220,72 @@ const refreshAccessToken = async (req, res) => {
     const tokenHash = hashToken(token);
     const sessions = Array.isArray(user.sessions) ? user.sessions : [];
 
-    // 1. Check active hashed session
+    // 1. Check active hashed session -> atomic rotation
     const activeSession = sessions.find(
       (s) => s.tokenHash === tokenHash && (!s.expiresAt || new Date(s.expiresAt) > now)
     );
     if (activeSession) {
-      const { accessToken } = generateTokens(user._id, Boolean(activeSession.rm));
-      setRefreshCookie(res, token, Boolean(activeSession.rm));
-      return res.json({ accessToken, refreshToken: token, user });
+      const fid = activeSession.fid;
+      const rm = Boolean(activeSession.rm);
+      const { accessToken, refreshToken: newRefreshToken } = generateTokens(user._id, rm);
+      const newHash = hashToken(newRefreshToken);
+      const newExpiresAt = computeSessionExpiresAt(rm, now.getTime());
+      const wrappingKey = resolveGraceWrappingKey();
+      const graceEncRt = encryptGraceToken(
+        newRefreshToken,
+        { userId: user._id, fid, prevTokenHash: tokenHash },
+        wrappingKey
+      );
+
+      const rotatedUser = await User.findOneAndUpdate(
+        {
+          _id: user._id,
+          sessions: {
+            $elemMatch: {
+              fid,
+              tokenHash,
+              $or: [{ expiresAt: { $gt: now } }, { expiresAt: null }],
+            },
+          },
+        },
+        {
+          $set: {
+            'sessions.$.prevTokenHash': tokenHash,
+            'sessions.$.tokenHash': newHash,
+            'sessions.$.graceEncRt': graceEncRt,
+            'sessions.$.graceExpiresAt': new Date(now.getTime() + GRACE_TTL_MS),
+            'sessions.$.updatedAt': now,
+            'sessions.$.expiresAt': newExpiresAt,
+          },
+        },
+        { new: true }
+      );
+
+      if (rotatedUser) {
+        setRefreshCookie(res, newRefreshToken, rm);
+        return res.json({ accessToken, refreshToken: newRefreshToken, user: rotatedUser });
+      }
+
+      // Concurrent rotation loser -> re-read and recover from grace cache
+      const freshUser = await User.findById(user._id);
+      const winnerSession = (freshUser?.sessions || []).find(
+        (s) =>
+          s.fid === fid &&
+          s.prevTokenHash === tokenHash &&
+          s.graceEncRt &&
+          s.graceExpiresAt &&
+          new Date(s.graceExpiresAt) > now
+      );
+      if (!winnerSession) {
+        return res.status(401).json({ message: 'Invalid refresh token' });
+      }
+      const recoveredRt = decryptGraceToken(
+        winnerSession.graceEncRt,
+        { userId: user._id, fid, prevTokenHash: tokenHash },
+        wrappingKey
+      );
+      setRefreshCookie(res, recoveredRt, Boolean(winnerSession.rm));
+      return res.json({ accessToken, refreshToken: recoveredRt, user: freshUser });
     }
 
     // 2. Check idempotent grace-window recovery (concurrent migration loser)
