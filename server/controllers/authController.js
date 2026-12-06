@@ -308,6 +308,28 @@ const refreshAccessToken = async (req, res) => {
       return res.json({ accessToken, refreshToken: recoveredRt, user });
     }
 
+    // 2b. Scoped replay detection: prevTokenHash outside expired grace window -> revoke only that fid
+    const replaySession = sessions.find(
+      (s) =>
+        s.prevTokenHash === tokenHash &&
+        (!s.graceExpiresAt || new Date(s.graceExpiresAt) <= now)
+    );
+    if (replaySession) {
+      await User.updateOne(
+        { _id: user._id },
+        {
+          $pull: {
+            sessions: {
+              fid: replaySession.fid,
+              prevTokenHash: tokenHash,
+              $or: [{ graceExpiresAt: { $lte: now } }, { graceExpiresAt: null }],
+            },
+          },
+        }
+      );
+      return res.status(401).json({ message: 'Refresh token replay detected; session revoked' });
+    }
+
     // 3. Legacy plaintext token migration
     const isLegacyCurrent = user.refreshToken === token;
     const isLegacyInList = Array.isArray(user.refreshTokens) && user.refreshTokens.includes(token);
@@ -415,13 +437,26 @@ const refreshAccessToken = async (req, res) => {
 // POST /api/auth/logout
 const logout = async (req, res) => {
   try {
-    const token = req.cookies.refreshToken || req.body?.refreshToken || req.headers['x-refresh-token'];
-    if (token) {
+    const token = req.cookies?.refreshToken || req.body?.refreshToken || req.headers?.['x-refresh-token'];
+    if (token && typeof token === 'string') {
+      const tokenHash = hashToken(token);
       await User.updateMany(
-        { $or: [{ refreshToken: token }, { refreshTokens: token }] },
-        { $pull: { refreshTokens: token } }
+        {
+          $or: [
+            { 'sessions.tokenHash': tokenHash },
+            { 'sessions.prevTokenHash': tokenHash },
+            { refreshToken: token },
+            { refreshTokens: token },
+          ],
+        },
+        {
+          $pull: {
+            sessions: { $or: [{ tokenHash }, { prevTokenHash: tokenHash }] },
+            refreshTokens: token,
+          },
+        }
       );
-      await User.findOneAndUpdate({ refreshToken: token }, { refreshToken: null });
+      await User.updateMany({ refreshToken: token }, { $set: { refreshToken: null } });
     }
     res.clearCookie('refreshToken');
     res.json({ message: 'Logged out successfully' });
