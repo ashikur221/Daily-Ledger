@@ -74,12 +74,21 @@ userSchema.methods.comparePassword = async function (candidatePassword) {
   return bcrypt.compare(candidatePassword, this.passwordHash);
 };
 
-// Never return passwordHash or refreshToken in JSON
+const SENSITIVE_USER_FIELDS = [
+  'passwordHash',
+  'refreshToken',
+  'refreshTokens',
+  'previousRefreshToken',
+  'refreshTokenUpdatedAt',
+  'inviteToken',
+];
+
+// Never return passwordHash, refresh tokens, or inviteToken in JSON
 userSchema.methods.toJSON = function () {
   const obj = this.toObject();
-  delete obj.passwordHash;
-  delete obj.refreshToken;
-  delete obj.inviteToken;
+  for (const field of SENSITIVE_USER_FIELDS) {
+    delete obj[field];
+  }
   return obj;
 };
 

@@ -12,8 +12,10 @@ const protect = async (req, res, next) => {
     const token = authHeader.split(' ')[1];
     const decoded = jwt.verify(token, process.env.JWT_ACCESS_SECRET);
 
-    // Attach user to request (exclude sensitive fields)
-    const user = await User.findById(decoded.id).select('-passwordHash -refreshToken');
+    // Attach user to request (exclude all sensitive auth fields)
+    const user = await User.findById(decoded.id).select(
+      '-passwordHash -refreshToken -refreshTokens -previousRefreshToken -refreshTokenUpdatedAt -inviteToken'
+    );
     if (!user || !user.isActive) {
       return res.status(401).json({ message: 'User not found or deactivated' });
     }
