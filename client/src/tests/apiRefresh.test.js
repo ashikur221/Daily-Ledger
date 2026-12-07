@@ -109,7 +109,7 @@ test('Epoch invalidation during in-flight refresh discards stale response', asyn
   coord.destroy();
 });
 
-test('401/403 refresh failure clears accessToken, increments epoch, and broadcasts SESSION_LOGOUT', async () => {
+test('401 refresh failure clears accessToken, increments epoch, and broadcasts SESSION_LOGOUT', async () => {
   const sharedLocks = createMockLocks();
   const sharedStorage = createMockStorage();
   const broadcasts = [];
@@ -247,4 +247,42 @@ test('Follower tab waits for lock, performs its own refresh, and receives its ow
 
   tabA.destroy();
   tabB.destroy();
+});
+
+test('403 and 5xx refresh failures preserve session, epoch, and do not broadcast SESSION_LOGOUT', async () => {
+  const sharedLocks = createMockLocks();
+  const sharedStorage = createMockStorage();
+  const broadcasts = [];
+
+  const coord = createSessionCoordinator({
+    tabId: 'tab_a',
+    indexedDB: null,
+    locks: sharedLocks,
+    localStorage: sharedStorage,
+    BroadcastChannel: class {
+      postMessage(msg) {
+        broadcasts.push(msg);
+      }
+      close() {}
+    },
+    window: null,
+  });
+
+  for (const status of [403, 500, 503]) {
+    setAccessToken('existing_tok');
+    const mockHttp = {
+      post: async () => {
+        const err = new Error(`HTTP ${status}`);
+        err.response = { status };
+        throw err;
+      },
+    };
+
+    await assert.rejects(() => requestTokenRefresh(coord, mockHttp), new RegExp(`HTTP ${status}`));
+    assert.equal(getAccessToken(), 'existing_tok');
+    assert.equal(await coord.getSessionEpoch(), 0);
+    assert.equal(broadcasts.length, 0);
+  }
+
+  coord.destroy();
 });

@@ -91,7 +91,7 @@ export const requestTokenRefresh = async (coordinator = sessionCoordinator, http
           return data;
         } catch (err) {
           const status = err?.response?.status;
-          if (status === 401 || status === 403) {
+          if (status === 401) {
             setAccessToken(null);
             try {
               const logoutEpoch = await coordinator.incrementSessionEpoch();
