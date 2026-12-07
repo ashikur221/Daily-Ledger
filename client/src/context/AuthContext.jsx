@@ -28,6 +28,9 @@ export const AuthProvider = ({ children }) => {
 
   // Never block initial shell render on network auth refresh
   const [loading] = useState(false);
+  const [isVerifyingSession, setIsVerifyingSession] = useState(
+    () => typeof navigator !== 'undefined' && navigator.onLine
+  );
   const isRestoringRef = useRef(false);
   const [pendingSync, setPendingSync] = useState(0);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
@@ -50,14 +53,16 @@ export const AuthProvider = ({ children }) => {
     // If completely offline, keep storedUser (without offline admin privileges) and don't make network calls
     if (!navigator.onLine) {
       if (storedUser) {
-        setUser((prev) => prev || { ...storedUser, role: 'member' });
+        setUser((prev) => (prev ? { ...prev, role: 'member' } : { ...storedUser, role: 'member' }));
       }
+      setIsVerifyingSession(false);
       markStartup('dl:auth_ready', { mode: 'offline', hasUser: Boolean(storedUser) });
       return;
     }
 
     markStartup('dl:auth_ready', { mode: 'non_blocking', hasUser: Boolean(storedUser) });
     isRestoringRef.current = true;
+    setIsVerifyingSession(true);
 
     try {
       const data = await requestTokenRefresh();
@@ -82,12 +87,15 @@ export const AuthProvider = ({ children }) => {
         })
         .catch(() => {});
     } catch {
-      // On any background refresh failure, retain cached offline user session (with member role)
+      // On any background refresh failure, retain cached offline user session (with member role only)
       if (storedUser) {
-        setUser((prev) => prev || { ...storedUser, role: 'member' });
+        setUser((prev) => (prev ? { ...prev, role: 'member' } : { ...storedUser, role: 'member' }));
+      } else {
+        setUser((prev) => (prev ? { ...prev, role: 'member' } : null));
       }
     } finally {
       isRestoringRef.current = false;
+      setIsVerifyingSession(false);
     }
   }, [toast]);
 
@@ -105,6 +113,7 @@ export const AuthProvider = ({ children }) => {
     // Listen for forced logout (e.g., refresh token expired)
     const handleLogout = () => {
       setUser(null);
+      setIsVerifyingSession(false);
       setAccessToken(null);
     };
     window.addEventListener('auth:logout', handleLogout);
@@ -233,6 +242,7 @@ export const AuthProvider = ({ children }) => {
     localStorage.removeItem(ACTIVE_USER_KEY);
     localStorage.removeItem('daily_ledger_auth');
     setPendingSync(0);
+    setIsVerifyingSession(false);
     setAccessToken(null);
     setUser(null);
     toast.info('Signed out successfully');
@@ -243,6 +253,7 @@ export const AuthProvider = ({ children }) => {
       value={{
         user,
         loading,
+        isVerifyingSession,
         login,
         register,
         logout,

@@ -7,9 +7,10 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLIENT_SRC = path.resolve(__dirname, '../src');
 
-test('AuthContext initializes loading=false and defaults cached user role to member until verified', () => {
+test('AuthContext initializes loading=false, exposes isVerifyingSession, and restricts unverified role to member', () => {
   const src = fs.readFileSync(path.join(CLIENT_SRC, 'context/AuthContext.jsx'), 'utf8');
   assert.match(src, /const \[loading\] = useState\(false\)/);
+  assert.match(src, /isVerifyingSession/);
   assert.match(src, /return \{ \.\.\.parsed\.user, role: 'member' \}/);
   assert.match(src, /syncTwoWay\(needsFullPull\)/);
 });
@@ -26,10 +27,12 @@ test('seedHelper.js short-circuits when CLEAN_PURGE_FLAG is already set', () => 
   assert.match(src, /if \(localStorage\.getItem\(CLEAN_PURGE_FLAG\) === 'true'\)\s*\{\s*return;\s*\}/);
 });
 
-test('App.jsx defers seedInitialDataIfNeeded and code-splits secondary routes', () => {
+test('App.jsx defers seedInitialDataIfNeeded, code-splits secondary routes, and guards /admin during verification', () => {
   const src = fs.readFileSync(path.join(CLIENT_SRC, 'App.jsx'), 'utf8');
   assert.doesNotMatch(src, /^seedInitialDataIfNeeded\(\);/m);
   assert.match(src, /React\.lazy\(\(\) => import\('\.\/pages\/AiPage'\)\)/);
   assert.match(src, /React\.lazy\(\(\) => import\('\.\/pages\/AdminPage'\)\)/);
   assert.match(src, /<React\.Suspense fallback=\{<RouteSuspenseFallback \/>\}>/);
+  assert.match(src, /function AdminRouteGuard\(\{ user, isVerifyingSession \}\)/);
+  assert.match(src, /path="\/admin" element=\{<AdminRouteGuard/);
 });

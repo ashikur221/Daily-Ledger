@@ -53,6 +53,16 @@ function RouteSuspenseFallback() {
   );
 }
 
+function AdminRouteGuard({ user, isVerifyingSession }) {
+  if (user?.role === 'admin') {
+    return <AdminPage />;
+  }
+  if (isVerifyingSession) {
+    return <RouteSuspenseFallback />;
+  }
+  return <Navigate to="/" replace />;
+}
+
 function TasksOrLegacyVaultRoute() {
   const { search } = useLocation();
   const params = new URLSearchParams(search);
@@ -74,7 +84,7 @@ function LegacyProductivityRedirect() {
 }
 
 function AppContent() {
-  const { user, loading, isOnline, pendingSync, refreshPendingCount } = useAuth();
+  const { user, loading, isVerifyingSession, isOnline, pendingSync, refreshPendingCount } = useAuth();
   const toast = useToast();
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
   const location = useLocation();
@@ -230,8 +240,16 @@ function AppContent() {
     );
   }
 
-  // If not logged in, allow them to log in or register
+  // If not logged in, allow them to log in or register.
+  // If directly opening /admin while an online HttpOnly cookie refresh is still verifying, hold briefly without redirecting.
   if (!user) {
+    if (isVerifyingSession && location.pathname === '/admin') {
+      return (
+        <div className="auth-shell">
+          <RouteSuspenseFallback />
+        </div>
+      );
+    }
     return (
       <div className="auth-shell">
         <React.Suspense fallback={<RouteSuspenseFallback />}>
@@ -387,7 +405,7 @@ function AppContent() {
                 <Route path="/notifications" element={<NotificationsPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
                 <Route path="/developer" element={<DeveloperPage />} />
-                {user?.role === 'admin' && <Route path="/admin" element={<AdminPage />} />}
+                <Route path="/admin" element={<AdminRouteGuard user={user} isVerifyingSession={isVerifyingSession} />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
             )}
