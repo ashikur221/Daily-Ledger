@@ -1,5 +1,6 @@
 import db from '../db/localDb';
 import api from './api';
+import { sessionCoordinator } from './sessionCoordinator.js';
 
 const LAST_SYNC_KEY = 'daily_ledger_last_sync_time';
 
@@ -23,7 +24,8 @@ export const clearLocalUserData = async () => {
 /**
  * 1. PUSH: Flush local changes to the server
  */
-export const flushSyncQueue = async () => {
+export const flushSyncQueue = async (coordinator = sessionCoordinator) => {
+  const startEpoch = await coordinator.getSessionEpoch();
   const pending = await db.syncQueue.toArray();
   if (pending.length === 0) return { synced: 0, failed: 0 };
 
@@ -49,6 +51,10 @@ export const flushSyncQueue = async () => {
       if (validRecords.length === 0) continue;
 
       const { data } = await api.post(`/${entity}/sync`, { records: validRecords });
+
+      if ((await coordinator.getSessionEpoch()) !== startEpoch) {
+        return { synced: totalSynced, failed: totalFailed, aborted: true };
+      }
 
       await Promise.all(
         (data.synced || []).map(async (localId) => {
@@ -151,11 +157,18 @@ export const pullDeltaChanges = async (forceFull = false) => {
  * 3. COMPLETE TWO-WAY SYNC: Push local changes first, then pull remote deltas
  * @param {boolean} forceFull - When true, forces complete download of all records from cloud
  */
-export const syncTwoWay = async (forceFull = false) => {
+export const syncTwoWay = async (forceFull = false, coordinator = sessionCoordinator) => {
+  const startEpoch = await coordinator.getSessionEpoch();
   // Push upstream
-  const pushRes = await flushSyncQueue();
+  const pushRes = await flushSyncQueue(coordinator);
+  if (pushRes?.aborted || (await coordinator.getSessionEpoch()) !== startEpoch) {
+    return { synced: 0, pulled: 0, failed: 0, aborted: true };
+  }
   // Pull downstream
   const pullRes = await pullDeltaChanges(forceFull);
+  if ((await coordinator.getSessionEpoch()) !== startEpoch) {
+    return { synced: 0, pulled: 0, failed: 0, aborted: true };
+  }
 
   // Trigger custom window event so open pages can refresh data automatically
   if (pullRes.pulled > 0) {

@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import api, { setAccessToken, setOnTokenRefreshed, requestTokenRefresh } from '../services/api';
+import { sessionCoordinator, SESSION_EVENTS } from '../services/sessionCoordinator';
 import { syncTwoWay, initNetworkSync, getPendingCount, clearLocalUserData, flushSyncQueue } from '../services/syncService';
 import { saveOfflineVerifier, removeOfflineVerifier, verifyOfflinePassword } from '../utils/offlineAuth';
 import { useToast } from './ToastContext';
@@ -118,6 +119,22 @@ export const AuthProvider = ({ children }) => {
     };
     window.addEventListener('auth:logout', handleLogout);
 
+    // Cross-tab session coordinator subscription
+    const unsubscribeCoordinator = sessionCoordinator.subscribe((event) => {
+      if (event.type === SESSION_EVENTS.SESSION_LOGOUT) {
+        setUser(null);
+        setIsVerifyingSession(false);
+        setAccessToken(null);
+        setPendingSync(0);
+        window.dispatchEvent(new Event('auth:logout'));
+      } else if (event.type === SESSION_EVENTS.ACCOUNT_SWITCHED) {
+        setAccessToken(null);
+        setPendingSync(0);
+        window.dispatchEvent(new Event('auth:logout'));
+        restoreSession();
+      }
+    });
+
     // Network status
     const handleOnline = () => {
       setIsOnline(true);
@@ -151,6 +168,7 @@ export const AuthProvider = ({ children }) => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('daily_ledger:sync_completed', refreshPendingCount);
+      unsubscribeCoordinator();
       cleanup();
     };
   }, [restoreSession, toast]);
@@ -175,6 +193,8 @@ export const AuthProvider = ({ children }) => {
       await clearLocalUserData();
       localStorage.setItem(ACTIVE_USER_KEY, newKey);
       needsFullPull = true;
+      const switchEpoch = await sessionCoordinator.incrementSessionEpoch();
+      sessionCoordinator.broadcastEvent(SESSION_EVENTS.ACCOUNT_SWITCHED, switchEpoch);
     }
 
     if (rememberMe) {
@@ -217,6 +237,8 @@ export const AuthProvider = ({ children }) => {
     if (newKey) {
       localStorage.setItem(ACTIVE_USER_KEY, newKey);
     }
+    const registerEpoch = await sessionCoordinator.incrementSessionEpoch();
+    sessionCoordinator.broadcastEvent(SESSION_EVENTS.ACCOUNT_SWITCHED, registerEpoch);
     syncTwoWay(true).then(() => refreshPendingCount()).catch(() => {});
     return data.user;
   };
@@ -245,6 +267,11 @@ export const AuthProvider = ({ children }) => {
     setIsVerifyingSession(false);
     setAccessToken(null);
     setUser(null);
+    try {
+      const logoutEpoch = await sessionCoordinator.incrementSessionEpoch();
+      sessionCoordinator.broadcastEvent(SESSION_EVENTS.SESSION_LOGOUT, logoutEpoch);
+    } catch {}
+    window.dispatchEvent(new Event('auth:logout'));
     toast.info('Signed out successfully');
   };
 
