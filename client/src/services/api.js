@@ -1,6 +1,7 @@
 import axios from 'axios';
+import { sessionCoordinator, SESSION_EVENTS } from './sessionCoordinator.js';
 
-const BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+const BASE_URL = import.meta.env?.VITE_API_URL || 'http://localhost:5000/api';
 
 let _accessToken = null;
 try {
@@ -35,43 +36,74 @@ let _refreshPromise = null;
 
 /**
  * Unified singleton for token refreshing across the entire app.
- * Prevents race conditions and multiple conflicting refresh calls.
+ * Coordinates across tabs via sessionCoordinator to prevent refresh races and stale session resurrection.
  */
-export const requestTokenRefresh = async () => {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+export const requestTokenRefresh = async (coordinator = sessionCoordinator, httpClient = axios) => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw new Error('Offline');
   }
   if (_refreshPromise) return _refreshPromise;
 
   _refreshPromise = (async () => {
     try {
-      let refreshBody = {};
-      const storedAuth = localStorage.getItem('daily_ledger_auth');
-      if (storedAuth) {
-        try {
-          const parsed = JSON.parse(storedAuth);
-          if (parsed.refreshToken) refreshBody.refreshToken = parsed.refreshToken;
-        } catch {}
-      }
+      const startEpoch = await coordinator.getSessionEpoch();
 
-      const { data } = await axios.post(`${BASE_URL}/auth/refresh`, refreshBody, {
-        withCredentials: true,
-        timeout: 8000,
+      return await coordinator.withRefreshLock(async () => {
+        const lockEpoch = await coordinator.getSessionEpoch();
+        if (lockEpoch !== startEpoch) {
+          throw new Error('Session epoch changed before refresh');
+        }
+
+        let refreshBody = {};
+        try {
+          const storedAuth = typeof localStorage !== 'undefined' ? localStorage.getItem('daily_ledger_auth') : null;
+          if (storedAuth) {
+            const parsed = JSON.parse(storedAuth);
+            if (parsed.refreshToken) refreshBody.refreshToken = parsed.refreshToken;
+          }
+        } catch {}
+
+        try {
+          const { data } = await httpClient.post(`${BASE_URL}/auth/refresh`, refreshBody, {
+            withCredentials: true,
+            timeout: 8000,
+          });
+
+          const endEpoch = await coordinator.getSessionEpoch();
+          if (endEpoch !== startEpoch) {
+            throw new Error('Stale refresh response discarded due to epoch change');
+          }
+
+          setAccessToken(data.accessToken);
+
+          if (data.refreshToken && typeof localStorage !== 'undefined') {
+            try {
+              const currentAuth = JSON.parse(localStorage.getItem('daily_ledger_auth') || '{}');
+              localStorage.setItem(
+                'daily_ledger_auth',
+                JSON.stringify({ ...currentAuth, refreshToken: data.refreshToken, user: data.user })
+              );
+            } catch {}
+          }
+
+          if (_onTokenRefreshed) _onTokenRefreshed(data);
+          coordinator.broadcastEvent(SESSION_EVENTS.SESSION_REFRESHED, startEpoch);
+          return data;
+        } catch (err) {
+          const status = err?.response?.status;
+          if (status === 401 || status === 403) {
+            setAccessToken(null);
+            try {
+              const logoutEpoch = await coordinator.incrementSessionEpoch();
+              coordinator.broadcastEvent(SESSION_EVENTS.SESSION_LOGOUT, logoutEpoch);
+            } catch {}
+            if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+              window.dispatchEvent(new Event('auth:logout'));
+            }
+          }
+          throw err;
+        }
       });
-      setAccessToken(data.accessToken);
-
-      if (data.refreshToken) {
-        try {
-          const currentAuth = JSON.parse(localStorage.getItem('daily_ledger_auth') || '{}');
-          localStorage.setItem(
-            'daily_ledger_auth',
-            JSON.stringify({ ...currentAuth, refreshToken: data.refreshToken, user: data.user })
-          );
-        } catch {}
-      }
-
-      if (_onTokenRefreshed) _onTokenRefreshed(data);
-      return data;
     } finally {
       _refreshPromise = null;
     }
