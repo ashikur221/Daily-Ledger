@@ -232,5 +232,24 @@ test('Broadcast payload privacy, event validation, and stale/duplicate filtering
   const sent = coord.broadcastEvent(SESSION_EVENTS.SESSION_REFRESHED, 8);
   assert.deepEqual(Object.keys(sent).sort(), ['epoch', 'senderTabId', 'timestamp', 'type']);
 
+  // Same-epoch SESSION_REFRESHED with newer timestamp is accepted
+  const nowTs = Date.now() + 1000;
+  const sameEpochRefresh = coord._handleIncomingEvent({
+    type: SESSION_EVENTS.SESSION_REFRESHED,
+    epoch: 5,
+    senderTabId: 'tab_other',
+    timestamp: nowTs,
+  });
+  assert.equal(sameEpochRefresh, true);
+
+  // Duplicate SESSION_REFRESHED with same timestamp is ignored
+  const dupRefresh = coord._handleIncomingEvent({
+    type: SESSION_EVENTS.SESSION_REFRESHED,
+    epoch: 5,
+    senderTabId: 'tab_other',
+    timestamp: nowTs,
+  });
+  assert.equal(dupRefresh, false);
+
   coord.destroy();
 });

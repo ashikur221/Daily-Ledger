@@ -191,13 +191,17 @@ export function createSessionCoordinator(deps = {}) {
   function handleIncomingEvent(rawPayload) {
     if (destroyed || !isValidEventPayload(rawPayload)) return false;
     if (rawPayload.senderTabId === tabId) return false;
-    if (rawPayload.epoch <= lastAppliedEpoch) return false;
 
-    lastAppliedEpoch = rawPayload.epoch;
-    memoryEpoch = Math.max(memoryEpoch, rawPayload.epoch);
     if (rawPayload.type === SESSION_EVENTS.SESSION_REFRESHED) {
-      lastRefreshTimestamp = Math.max(lastRefreshTimestamp, rawPayload.timestamp);
+      if (rawPayload.epoch < lastAppliedEpoch) return false;
+      if (rawPayload.timestamp <= lastRefreshTimestamp) return false;
+      lastRefreshTimestamp = rawPayload.timestamp;
+    } else {
+      if (rawPayload.epoch <= lastAppliedEpoch) return false;
     }
+
+    lastAppliedEpoch = Math.max(lastAppliedEpoch, rawPayload.epoch);
+    memoryEpoch = Math.max(memoryEpoch, rawPayload.epoch);
 
     for (const listener of listeners) {
       try {
