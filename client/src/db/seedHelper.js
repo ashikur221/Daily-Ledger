@@ -11,6 +11,10 @@ const CLEAN_PURGE_FLAG = 'daily_ledger_cleaned_v2';
  */
 export async function seedInitialDataIfNeeded() {
   try {
+    if (localStorage.getItem(CLEAN_PURGE_FLAG) === 'true') {
+      return;
+    }
+
     // 1. Purge local dummy seed transactions (localId starts with 'seed_')
     const allTxs = await db.transactions.toArray();
     const seedTxIds = allTxs

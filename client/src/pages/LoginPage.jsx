@@ -3,6 +3,7 @@ import { useNavigate, Link, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { getOfflineVerifier, LEGACY_OFFLINE_VERIFIER_MESSAGE } from '../utils/offlineAuth';
+import { markStartup } from '../utils/startupPerf';
 
 export default function LoginPage() {
   const { login, isOnline } = useAuth();
@@ -21,8 +22,11 @@ export default function LoginPage() {
 
   // Background ping to warm up backend on Render free tier immediately
   useEffect(() => {
-    const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
-    fetch(`${apiUrl}/health`).catch(() => {});
+    markStartup('dl:first_usable', { route: '/login' });
+    if (navigator.onLine) {
+      const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+      fetch(`${apiUrl}/health`).catch(() => {});
+    }
   }, []);
 
   const offlineVerifier = getOfflineVerifier();

@@ -1,8 +1,9 @@
-import { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import api, { setAccessToken, setOnTokenRefreshed, requestTokenRefresh } from '../services/api';
 import { syncTwoWay, initNetworkSync, getPendingCount, clearLocalUserData, flushSyncQueue } from '../services/syncService';
 import { saveOfflineVerifier, removeOfflineVerifier, verifyOfflinePassword } from '../utils/offlineAuth';
 import { useToast } from './ToastContext';
+import { markStartup } from '../utils/startupPerf';
 
 const ACTIVE_USER_KEY = 'daily_ledger_active_user_id';
 const getUserKey = (u) => String(u?._id || u?.id || u?.email || '').toLowerCase();
@@ -12,24 +13,32 @@ const AuthContext = createContext(null);
 export const AuthProvider = ({ children }) => {
   const toast = useToast();
 
-  // Initialize user synchronously from localStorage if available so offline loads render immediately
+  // Initialize user synchronously from localStorage if available so offline loads render immediately.
+  // Start with member role until server refresh verifies privileges online.
   const [user, setUser] = useState(() => {
     try {
       const stored = localStorage.getItem('daily_ledger_auth');
       if (stored) {
         const parsed = JSON.parse(stored);
-        if (parsed.user) return parsed.user;
+        if (parsed.user) return { ...parsed.user, role: 'member' };
       }
     } catch {}
     return null;
   });
 
-  const [loading, setLoading] = useState(true);
+  // Never block initial shell render on network auth refresh
+  const [loading] = useState(false);
+  const [isVerifyingSession, setIsVerifyingSession] = useState(
+    () => typeof navigator !== 'undefined' && navigator.onLine
+  );
+  const isRestoringRef = useRef(false);
   const [pendingSync, setPendingSync] = useState(0);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
-  // Try to restore session via unified token refresh
+  // Try to restore/verify session via unified token refresh in the background
   const restoreSession = useCallback(async () => {
+    if (isRestoringRef.current) return;
+
     let storedUser = null;
     const storedAuth = localStorage.getItem('daily_ledger_auth');
     if (storedAuth) {
@@ -37,7 +46,6 @@ export const AuthProvider = ({ children }) => {
         const parsed = JSON.parse(storedAuth);
         if (parsed.user) {
           storedUser = parsed.user;
-          setUser(storedUser);
         }
       } catch {}
     }
@@ -45,11 +53,16 @@ export const AuthProvider = ({ children }) => {
     // If completely offline, keep storedUser (without offline admin privileges) and don't make network calls
     if (!navigator.onLine) {
       if (storedUser) {
-        setUser({ ...storedUser, role: 'member' });
+        setUser((prev) => (prev ? { ...prev, role: 'member' } : { ...storedUser, role: 'member' }));
       }
-      setLoading(false);
+      setIsVerifyingSession(false);
+      markStartup('dl:auth_ready', { mode: 'offline', hasUser: Boolean(storedUser) });
       return;
     }
+
+    markStartup('dl:auth_ready', { mode: 'non_blocking', hasUser: Boolean(storedUser) });
+    isRestoringRef.current = true;
+    setIsVerifyingSession(true);
 
     try {
       const data = await requestTokenRefresh();
@@ -64,8 +77,8 @@ export const AuthProvider = ({ children }) => {
         needsFullPull = true;
       }
 
-      // Run full two-way sync on session restore so another device's updates always appear on refresh
-      syncTwoWay(true)
+      // Run two-way sync on session restore (delta unless account switched)
+      syncTwoWay(needsFullPull)
         .then(() => {
           refreshPendingCount();
           if (needsFullPull) {
@@ -73,14 +86,16 @@ export const AuthProvider = ({ children }) => {
           }
         })
         .catch(() => {});
-    } catch (err) {
-      // On any background refresh failure, retain cached offline user session!
-      // NEVER kick the user to login while they are using the app
+    } catch {
+      // On any background refresh failure, retain cached offline user session (with member role only)
       if (storedUser) {
-        setUser(storedUser);
+        setUser((prev) => (prev ? { ...prev, role: 'member' } : { ...storedUser, role: 'member' }));
+      } else {
+        setUser((prev) => (prev ? { ...prev, role: 'member' } : null));
       }
     } finally {
-      setLoading(false);
+      isRestoringRef.current = false;
+      setIsVerifyingSession(false);
     }
   }, [toast]);
 
@@ -98,6 +113,7 @@ export const AuthProvider = ({ children }) => {
     // Listen for forced logout (e.g., refresh token expired)
     const handleLogout = () => {
       setUser(null);
+      setIsVerifyingSession(false);
       setAccessToken(null);
     };
     window.addEventListener('auth:logout', handleLogout);
@@ -226,6 +242,7 @@ export const AuthProvider = ({ children }) => {
     localStorage.removeItem(ACTIVE_USER_KEY);
     localStorage.removeItem('daily_ledger_auth');
     setPendingSync(0);
+    setIsVerifyingSession(false);
     setAccessToken(null);
     setUser(null);
     toast.info('Signed out successfully');
@@ -236,6 +253,7 @@ export const AuthProvider = ({ children }) => {
       value={{
         user,
         loading,
+        isVerifyingSession,
         login,
         register,
         logout,

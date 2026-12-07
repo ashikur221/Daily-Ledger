@@ -3,6 +3,15 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import './index.css';
 import App from './App.jsx';
+import { markStartup } from './utils/startupPerf';
+
+markStartup('dl:js_start');
+
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.ready
+    .then(() => markStartup('dl:sw_ready'))
+    .catch(() => {});
+}
 
 // Register PWA service worker for offline support with auto-reload on update
 registerSW({
