@@ -66,6 +66,9 @@ export const flushSyncQueue = async (coordinator = sessionCoordinator) => {
       totalSynced += (data.synced || []).length;
       totalFailed += data.failed || 0;
     } catch (err) {
+      if ((await coordinator.getSessionEpoch()) !== startEpoch) {
+        return { synced: totalSynced, failed: totalFailed, aborted: true };
+      }
       await Promise.all(
         items.map((item) =>
           db.syncQueue.update(item.id, { retries: (item.retries || 0) + 1 })

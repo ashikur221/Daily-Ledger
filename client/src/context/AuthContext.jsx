@@ -122,6 +122,9 @@ export const AuthProvider = ({ children }) => {
     // Cross-tab session coordinator subscription
     const unsubscribeCoordinator = sessionCoordinator.subscribe((event) => {
       if (event.type === SESSION_EVENTS.SESSION_LOGOUT) {
+        clearLocalUserData().catch(() => {});
+        localStorage.removeItem(ACTIVE_USER_KEY);
+        localStorage.removeItem('daily_ledger_auth');
         setUser(null);
         setIsVerifyingSession(false);
         setAccessToken(null);
