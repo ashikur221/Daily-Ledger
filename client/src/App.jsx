@@ -28,30 +28,30 @@ import { VaultSessionProvider } from './context/VaultSessionContext';
 import { syncTwoWay } from './services/syncService';
 import { checkAndDispatchDailyNotification } from './services/budgetNotificationService';
 import DashboardPage from './pages/DashboardPage';
-import LedgerPage from './pages/LedgerPage';
-import TransactionsPage from './pages/TransactionsPage';
-import DepositsPage from './pages/DepositsPage';
-import AccountsPage from './pages/AccountsPage';
-import ToolsPage from './pages/ToolsPage';
-import SettingsPage from './pages/SettingsPage';
-import AdminPage from './pages/AdminPage';
-import DeveloperPage from './pages/DeveloperPage';
-import ProductivityPage from './pages/ProductivityPage';
-import AiPage from './pages/AiPage';
-import NotificationsPage from './pages/NotificationsPage';
 import LoginPage from './pages/LoginPage';
-import RegisterPage from './pages/RegisterPage';
 import { seedInitialDataIfNeeded } from './db/seedHelper';
 import './App.css';
 
-// Seed initial historical data on startup
-seedInitialDataIfNeeded();
+const LedgerPage = React.lazy(() => import('./pages/LedgerPage'));
+const TransactionsPage = React.lazy(() => import('./pages/TransactionsPage'));
+const DepositsPage = React.lazy(() => import('./pages/DepositsPage'));
+const AccountsPage = React.lazy(() => import('./pages/AccountsPage'));
+const ToolsPage = React.lazy(() => import('./pages/ToolsPage'));
+const SettingsPage = React.lazy(() => import('./pages/SettingsPage'));
+const AdminPage = React.lazy(() => import('./pages/AdminPage'));
+const DeveloperPage = React.lazy(() => import('./pages/DeveloperPage'));
+const ProductivityPage = React.lazy(() => import('./pages/ProductivityPage'));
+const AiPage = React.lazy(() => import('./pages/AiPage'));
+const NotificationsPage = React.lazy(() => import('./pages/NotificationsPage'));
+const RegisterPage = React.lazy(() => import('./pages/RegisterPage'));
 
-// Pre-warm the backend server on startup
-try {
-  const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
-  fetch(`${apiUrl}/health`).catch(() => {});
-} catch {}
+function RouteSuspenseFallback() {
+  return (
+    <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '240px' }}>
+      <div className="spinner-lg" />
+    </div>
+  );
+}
 
 function TasksOrLegacyVaultRoute() {
   const { search } = useLocation();
@@ -183,6 +183,19 @@ function AppContent() {
     };
   }, [user, navigate]);
 
+  React.useEffect(() => {
+    const timer = setTimeout(() => {
+      seedInitialDataIfNeeded().catch(() => {});
+      if (navigator.onLine) {
+        try {
+          const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+          fetch(`${apiUrl}/health`).catch(() => {});
+        } catch {}
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
+
   // Complete deferred notification navigation if user launched from closed tray while authenticating
   React.useEffect(() => {
     if (loading || !user) return;
@@ -221,15 +234,17 @@ function AppContent() {
   if (!user) {
     return (
       <div className="auth-shell">
-        <PageTransition>
-          {(displayLocation) => (
-            <Routes location={displayLocation}>
-              <Route path="/login" element={<LoginPage />} />
-              <Route path="/register" element={<RegisterPage />} />
-              <Route path="*" element={<Navigate to="/login" replace />} />
-            </Routes>
-          )}
-        </PageTransition>
+        <React.Suspense fallback={<RouteSuspenseFallback />}>
+          <PageTransition>
+            {(displayLocation) => (
+              <Routes location={displayLocation}>
+                <Route path="/login" element={<LoginPage />} />
+                <Route path="/register" element={<RegisterPage />} />
+                <Route path="*" element={<Navigate to="/login" replace />} />
+              </Routes>
+            )}
+          </PageTransition>
+        </React.Suspense>
       </div>
     );
   }
@@ -354,28 +369,30 @@ function AppContent() {
 
       {/* Main Routed Content Area with Global Page Transition */}
       <main className="main-content">
-        <PageTransition>
-          {(displayLocation) => (
-            <Routes location={displayLocation}>
-              <Route path="/" element={<DashboardPage />} />
-              <Route path="/ledger" element={<LedgerPage />} />
-              <Route path="/transactions" element={<TransactionsPage />} />
-              <Route path="/deposits" element={<DepositsPage />} />
-              <Route path="/accounts" element={<AccountsPage />} />
-              <Route path="/tools" element={<ToolsPage />} />
-              <Route path="/tasks" element={<TasksOrLegacyVaultRoute />} />
-              <Route path="/vault" element={<ProductivityPage section="vault" />} />
-              <Route path="/productivity" element={<LegacyProductivityRedirect />} />
-              <Route path="/reports" element={<Navigate to="/ai" replace />} />
-              <Route path="/ai" element={<AiPage />} />
-              <Route path="/notifications" element={<NotificationsPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="/developer" element={<DeveloperPage />} />
-              {user?.role === 'admin' && <Route path="/admin" element={<AdminPage />} />}
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          )}
-        </PageTransition>
+        <React.Suspense fallback={<RouteSuspenseFallback />}>
+          <PageTransition>
+            {(displayLocation) => (
+              <Routes location={displayLocation}>
+                <Route path="/" element={<DashboardPage />} />
+                <Route path="/ledger" element={<LedgerPage />} />
+                <Route path="/transactions" element={<TransactionsPage />} />
+                <Route path="/deposits" element={<DepositsPage />} />
+                <Route path="/accounts" element={<AccountsPage />} />
+                <Route path="/tools" element={<ToolsPage />} />
+                <Route path="/tasks" element={<TasksOrLegacyVaultRoute />} />
+                <Route path="/vault" element={<ProductivityPage section="vault" />} />
+                <Route path="/productivity" element={<LegacyProductivityRedirect />} />
+                <Route path="/reports" element={<Navigate to="/ai" replace />} />
+                <Route path="/ai" element={<AiPage />} />
+                <Route path="/notifications" element={<NotificationsPage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                <Route path="/developer" element={<DeveloperPage />} />
+                {user?.role === 'admin' && <Route path="/admin" element={<AdminPage />} />}
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            )}
+          </PageTransition>
+        </React.Suspense>
       </main>
 
       {/* Global App Footer (hidden on Ledger AI for ChatGPT-style full-height chat) */}

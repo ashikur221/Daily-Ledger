@@ -11,6 +11,7 @@ import { useConfirm } from '../context/ConfirmContext';
 import { queueSync } from '../services/syncService';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import api from '../services/api';
+import { markStartup } from '../utils/startupPerf';
 
 export default function DashboardPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -68,35 +69,15 @@ export default function DashboardPage() {
         db.transactions.where('isDeleted').equals(0).toArray(),
         getAllAccounts(),
       ]);
+      markStartup('dl:db_ready', { txCount: allTx.length, accountCount: allAccounts.length });
 
       setAvailableAccounts(allAccounts);
       calculateMetrics(allTx, selectedDate, allAccounts);
-
-      // Background sync from server if online
-      if (isOnline) {
-        api.get('/transactions?limit=2000').then(async (res) => {
-          if (res.data?.transactions) {
-            await db.transactions.bulkPut(
-              res.data.transactions.map((t) => ({
-                ...t,
-                localId: t.localId,
-                synced: true,
-                isDeleted: t.isDeleted ? 1 : 0,
-              }))
-            );
-            const [refreshedTx, refreshedAcc] = await Promise.all([
-              db.transactions.where('isDeleted').equals(0).toArray(),
-              getAllAccounts(),
-            ]);
-            setAvailableAccounts(refreshedAcc);
-            calculateMetrics(refreshedTx, selectedDate, refreshedAcc);
-          }
-        }).catch(() => {});
-      }
     } catch (err) {
       console.error('Error loading dashboard data:', err);
     } finally {
       setLoading(false);
+      markStartup('dl:first_usable', { route: '/' });
     }
   };
 

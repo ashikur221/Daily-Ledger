@@ -38,6 +38,9 @@ let _refreshPromise = null;
  * Prevents race conditions and multiple conflicting refresh calls.
  */
 export const requestTokenRefresh = async () => {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('Offline');
+  }
   if (_refreshPromise) return _refreshPromise;
 
   _refreshPromise = (async () => {
@@ -51,7 +54,10 @@ export const requestTokenRefresh = async () => {
         } catch {}
       }
 
-      const { data } = await axios.post(`${BASE_URL}/auth/refresh`, refreshBody, { withCredentials: true });
+      const { data } = await axios.post(`${BASE_URL}/auth/refresh`, refreshBody, {
+        withCredentials: true,
+        timeout: 8000,
+      });
       setAccessToken(data.accessToken);
 
       if (data.refreshToken) {
@@ -77,6 +83,7 @@ export const requestTokenRefresh = async () => {
 const api = axios.create({
   baseURL: BASE_URL,
   withCredentials: true, // send httpOnly refresh cookie
+  timeout: 15000,
 });
 
 // Attach access token to every request
