@@ -20,56 +20,89 @@ export const clearLocalUserData = async () => {
   window.dispatchEvent(new CustomEvent('daily_ledger:notifications_updated'));
 };
 
+let activeFlushPromise = null;
+let pendingFlushRequested = false;
+
 /**
- * 1. PUSH: Flush local changes to the server
+ * 1. PUSH: Flush local changes to the server (single-flight with follow-up)
  */
 export const flushSyncQueue = async () => {
-  const pending = await db.syncQueue.toArray();
-  if (pending.length === 0) return { synced: 0, failed: 0 };
-
-  const byEntity = pending.reduce((acc, item) => {
-    if (!acc[item.entity]) acc[item.entity] = [];
-    acc[item.entity].push(item);
-    return acc;
-  }, {});
-
-  let totalSynced = 0;
-  let totalFailed = 0;
-
-  for (const [entity, items] of Object.entries(byEntity)) {
-    try {
-      const records = await Promise.all(
-        items.map(async (item) => {
-          const record = await db[entity].get(item.localId);
-          return record || null;
-        })
-      );
-
-      const validRecords = records.filter(Boolean);
-      if (validRecords.length === 0) continue;
-
-      const { data } = await api.post(`/${entity}/sync`, { records: validRecords });
-
-      await Promise.all(
-        (data.synced || []).map(async (localId) => {
-          await db[entity].update(localId, { synced: true });
-          await db.syncQueue.where({ entity, localId }).delete();
-        })
-      );
-
-      totalSynced += (data.synced || []).length;
-      totalFailed += data.failed || 0;
-    } catch (err) {
-      await Promise.all(
-        items.map((item) =>
-          db.syncQueue.update(item.id, { retries: (item.retries || 0) + 1 })
-        )
-      );
-      totalFailed += items.length;
-    }
+  if (activeFlushPromise) {
+    pendingFlushRequested = true;
+    return activeFlushPromise;
   }
 
-  return { synced: totalSynced, failed: totalFailed };
+  activeFlushPromise = (async () => {
+    let aggregateSynced = 0;
+    let aggregateFailed = 0;
+
+    try {
+      do {
+        pendingFlushRequested = false;
+        const pending = await db.syncQueue.toArray();
+        if (pending.length === 0) break;
+
+        const byEntity = pending.reduce((acc, item) => {
+          if (!acc[item.entity]) acc[item.entity] = [];
+          acc[item.entity].push(item);
+          return acc;
+        }, {});
+
+        for (const [entity, items] of Object.entries(byEntity)) {
+          try {
+            const records = await Promise.all(
+              items.map(async (item) => {
+                const record = await db[entity].get(item.localId);
+                return record || null;
+              })
+            );
+
+            const validRecords = records.filter(Boolean);
+            if (validRecords.length === 0) continue;
+
+            const sentTimestamps = new Map(
+              validRecords.map((r) => [r.localId, r.clientUpdatedAt ? new Date(r.clientUpdatedAt).getTime() : 0])
+            );
+
+            const { data } = await api.post(`/${entity}/sync`, { records: validRecords });
+            const syncedIds = Array.isArray(data?.synced) ? data.synced : [];
+
+            await db.transaction('rw', db[entity], db.syncQueue, async () => {
+              for (const localId of syncedIds) {
+                const current = await db[entity].get(localId);
+                const currentTs = current?.clientUpdatedAt ? new Date(current.clientUpdatedAt).getTime() : 0;
+                const sentTs = sentTimestamps.get(localId) || 0;
+
+                // Only acknowledge if the record was not modified locally while the request was in flight
+                if (!current || currentTs <= sentTs) {
+                  if (current) {
+                    await db[entity].update(localId, { synced: true });
+                  }
+                  await db.syncQueue.where({ entity, localId }).delete();
+                }
+              }
+            });
+
+            aggregateSynced += syncedIds.length;
+            aggregateFailed += data?.failed || 0;
+          } catch (err) {
+            await Promise.all(
+              items.map((item) =>
+                db.syncQueue.update(item.id, { retries: (item.retries || 0) + 1 })
+              )
+            );
+            aggregateFailed += items.length;
+          }
+        }
+      } while (pendingFlushRequested);
+
+      return { synced: aggregateSynced, failed: aggregateFailed };
+    } finally {
+      activeFlushPromise = null;
+    }
+  })();
+
+  return activeFlushPromise;
 };
 
 /**
@@ -101,38 +134,43 @@ export const pullDeltaChanges = async (forceFull = false) => {
 
     let pulledCount = 0;
 
-    // A. Merge transactions
+    // A. Merge transactions (atomic check against pending syncQueue)
     if (Array.isArray(data.transactions) && data.transactions.length > 0) {
-      for (const t of data.transactions) {
-        // Only update if not currently modified in local syncQueue
-        const inQueue = await db.syncQueue.where({ entity: 'transactions', localId: t.localId }).first();
-        if (!inQueue) {
-          await db.transactions.put(t);
-          pulledCount++;
+      await db.transaction('rw', db.transactions, db.syncQueue, async () => {
+        for (const t of data.transactions) {
+          const inQueue = await db.syncQueue.where({ entity: 'transactions', localId: t.localId }).first();
+          if (!inQueue) {
+            await db.transactions.put(t);
+            pulledCount++;
+          }
         }
-      }
+      });
     }
 
-    // B. Merge accounts
+    // B. Merge accounts (atomic check against pending syncQueue)
     if (Array.isArray(data.accounts) && data.accounts.length > 0) {
-      for (const a of data.accounts) {
-        const inQueue = await db.syncQueue.where({ entity: 'accounts', localId: a.localId }).first();
-        if (!inQueue) {
-          await db.accounts.put(a);
-          pulledCount++;
+      await db.transaction('rw', db.accounts, db.syncQueue, async () => {
+        for (const a of data.accounts) {
+          const inQueue = await db.syncQueue.where({ entity: 'accounts', localId: a.localId }).first();
+          if (!inQueue) {
+            await db.accounts.put(a);
+            pulledCount++;
+          }
         }
-      }
+      });
     }
 
     // C. Merge tools (debts/loans/repayments)
     if (Array.isArray(data.tools) && data.tools.length > 0) {
-      for (const tool of data.tools) {
-        const inQueue = await db.syncQueue.where({ entity: 'tools', localId: tool.localId }).first();
-        if (!inQueue) {
-          await db.tools.put(tool);
-          pulledCount++;
+      await db.transaction('rw', db.tools, db.syncQueue, async () => {
+        for (const tool of data.tools) {
+          const inQueue = await db.syncQueue.where({ entity: 'tools', localId: tool.localId }).first();
+          if (!inQueue) {
+            await db.tools.put(tool);
+            pulledCount++;
+          }
         }
-      }
+      });
     }
 
     // Save latest sync timestamp
@@ -147,26 +185,60 @@ export const pullDeltaChanges = async (forceFull = false) => {
   }
 };
 
+let activeSyncPromise = null;
+let pendingSyncRequested = false;
+let pendingSyncForceFull = false;
+
 /**
- * 3. COMPLETE TWO-WAY SYNC: Push local changes first, then pull remote deltas
+ * 3. COMPLETE TWO-WAY SYNC: Push local changes first, then pull remote deltas (single-flight)
  * @param {boolean} forceFull - When true, forces complete download of all records from cloud
  */
 export const syncTwoWay = async (forceFull = false) => {
-  // Push upstream
-  const pushRes = await flushSyncQueue();
-  // Pull downstream
-  const pullRes = await pullDeltaChanges(forceFull);
-
-  // Trigger custom window event so open pages can refresh data automatically
-  if (pullRes.pulled > 0) {
-    window.dispatchEvent(new CustomEvent('daily_ledger:data_updated', { detail: pullRes }));
+  if (activeSyncPromise) {
+    pendingSyncRequested = true;
+    if (forceFull) pendingSyncForceFull = true;
+    return activeSyncPromise;
   }
 
-  return {
-    synced: pushRes.synced,
-    pulled: pullRes.pulled,
-    failed: pushRes.failed,
-  };
+  activeSyncPromise = (async () => {
+    let nextForceFull = forceFull;
+    let lastResult = { synced: 0, pulled: 0, failed: 0 };
+
+    try {
+      do {
+        pendingSyncRequested = false;
+        const runForceFull = nextForceFull;
+        nextForceFull = false;
+        pendingSyncForceFull = false;
+
+        // Push upstream
+        const pushRes = await flushSyncQueue();
+        // Pull downstream
+        const pullRes = await pullDeltaChanges(runForceFull);
+
+        // Trigger custom window event so open pages can refresh data automatically
+        if (pullRes.pulled > 0 && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('daily_ledger:data_updated', { detail: pullRes }));
+        }
+
+        lastResult = {
+          synced: lastResult.synced + pushRes.synced,
+          pulled: lastResult.pulled + pullRes.pulled,
+          failed: pushRes.failed,
+        };
+
+        if (pendingSyncRequested) {
+          nextForceFull = pendingSyncForceFull;
+        }
+      } while (pendingSyncRequested);
+
+      return lastResult;
+    } finally {
+      activeSyncPromise = null;
+    }
+  })();
+
+  return activeSyncPromise;
 };
 
 let autoFlushTimer = null;
