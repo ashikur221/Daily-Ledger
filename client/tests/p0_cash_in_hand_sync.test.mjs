@@ -114,33 +114,28 @@ function createTestHarness() {
   return { db, server, api, tables };
 }
 
-test('P0 Incident Reproduction: 3000 + 1000 income - 1200 offline expenses = 2800 after sync and on desktop', async () => {
+test('P0 Exact Owner Scenario: 4145 after income - 1280 offline expenses = 2865 after sync and on second device', async () => {
   const { db, server, api } = createTestHarness();
 
-  // 1. Initial Cash in Hand = 3000
-  const cashAccId = 'acc-cash-1';
-  await db.accounts.put({ localId: cashAccId, name: 'Cash in Hand', type: 'cash', balance: 3000, synced: true, clientUpdatedAt: new Date(1000) });
-  server.accounts.set(cashAccId, { localId: cashAccId, name: 'Cash in Hand', type: 'cash', balance: 3000, synced: true, clientUpdatedAt: new Date(1000) });
+  // 1. Cash in Hand after income = 4,145 (on both local and server)
+  const cashAccId = 'acc-cash-owner';
+  await db.accounts.put({ localId: cashAccId, name: 'Cash in Hand', type: 'cash', balance: 4145, synced: true, clientUpdatedAt: new Date(1000) });
+  server.accounts.set(cashAccId, { localId: cashAccId, name: 'Cash in Hand', type: 'cash', balance: 4145, synced: true, clientUpdatedAt: new Date(1000) });
 
-  // 2. Add 1000 income -> 4000
-  await db.transactions.put({ localId: 'tx-inc-1', type: 'income', amount: 1000, account: 'Cash in Hand', clientUpdatedAt: new Date(2000) });
-  await db.accounts.put({ localId: cashAccId, name: 'Cash in Hand', type: 'cash', balance: 4000, synced: false, clientUpdatedAt: new Date(2000) });
-  await api.post('/transactions/sync', { records: [await db.transactions.get('tx-inc-1')] });
-  await api.post('/accounts/sync', { records: [await db.accounts.get(cashAccId)] });
+  // 2. Offline expenses totaling 1,280 -> offline Cash in Hand = 2,865
+  const exp1 = { localId: 'tx-exp-1', type: 'expense', amount: 780, account: 'Cash in Hand', clientUpdatedAt: new Date(2000) };
+  const exp2 = { localId: 'tx-exp-2', type: 'expense', amount: 500, account: 'Cash in Hand', clientUpdatedAt: new Date(2100) };
+  await db.transactions.put(exp1);
+  await db.syncQueue.add({ entity: 'transactions', localId: exp1.localId, operation: 'upsert', retries: 0 });
+  await db.transactions.put(exp2);
+  await db.syncQueue.add({ entity: 'transactions', localId: exp2.localId, operation: 'upsert', retries: 0 });
 
-  // 3. Offline expenses totaling 1200 -> 2800
-  await db.transactions.put({ localId: 'tx-exp-1', type: 'expense', amount: 700, account: 'Cash in Hand', clientUpdatedAt: new Date(3000) });
-  await db.syncQueue.add({ entity: 'transactions', localId: 'tx-exp-1', operation: 'upsert', retries: 0 });
-  await db.transactions.put({ localId: 'tx-exp-2', type: 'expense', amount: 500, account: 'Cash in Hand', clientUpdatedAt: new Date(3100) });
-  await db.syncQueue.add({ entity: 'transactions', localId: 'tx-exp-2', operation: 'upsert', retries: 0 });
-
-  await db.accounts.put({ localId: cashAccId, name: 'Cash in Hand', type: 'cash', balance: 2800, synced: false, clientUpdatedAt: new Date(3100) });
+  await db.accounts.put({ localId: cashAccId, name: 'Cash in Hand', type: 'cash', balance: 2865, synced: false, clientUpdatedAt: new Date(2100) });
   await db.syncQueue.add({ entity: 'accounts', localId: cashAccId, operation: 'upsert', retries: 0 });
 
-  // Verify offline balance
-  assert.equal((await db.accounts.get(cashAccId)).balance, 2800);
+  assert.equal((await db.accounts.get(cashAccId)).balance, 2865);
 
-  // 4. Simulate partial failure: transactions sync succeeds, accounts sync fails
+  // 3. Reconnect with partial failure: transactions sync succeeds, accounts sync fails
   server.failAccountsSync = true;
   const pending = await db.syncQueue.toArray();
   const txItems = pending.filter((i) => i.entity === 'transactions');
@@ -154,13 +149,13 @@ test('P0 Incident Reproduction: 3000 + 1000 income - 1200 offline expenses = 280
 
   await assert.rejects(() => api.post('/accounts/sync', { records: [db.accounts.get(cashAccId)] }));
 
-  // 5. Pending account queue must survive partial failure
+  // Pending account queue survives partial failure
   const remainingQueue = await db.syncQueue.toArray();
   assert.equal(remainingQueue.length, 1);
   assert.equal(remainingQueue[0].entity, 'accounts');
   assert.equal(remainingQueue[0].localId, cashAccId);
 
-  // 6. Server pull must NOT overwrite pending local account (which is still 2800 locally, 4000 on server)
+  // Server pull must NOT restore 4,145 over pending local 2,865
   const pullRes = await api.get('/sync/pull');
   for (const a of pullRes.data.accounts) {
     const inQueue = await db.syncQueue.where({ entity: 'accounts', localId: a.localId }).first();
@@ -168,9 +163,9 @@ test('P0 Incident Reproduction: 3000 + 1000 income - 1200 offline expenses = 280
       await db.accounts.put(a);
     }
   }
-  assert.equal((await db.accounts.get(cashAccId)).balance, 2800);
+  assert.equal((await db.accounts.get(cashAccId)).balance, 2865);
 
-  // 7. Retry after server recovers -> desktop receives 2800
+  // 4. Retry sync after recovery -> server & second device receive 2,865
   server.failAccountsSync = false;
   const accRecords = await Promise.all(accItems.map((i) => db.accounts.get(i.localId)));
   const accRes = await api.post('/accounts/sync', { records: accRecords });
@@ -179,6 +174,22 @@ test('P0 Incident Reproduction: 3000 + 1000 income - 1200 offline expenses = 280
   }
 
   assert.equal((await db.syncQueue.toArray()).length, 0);
-  assert.equal(server.accounts.get(cashAccId).balance, 2800);
-  assert.equal(server.transactions.size, 3);
+  assert.equal(server.accounts.get(cashAccId).balance, 2865);
+
+  // Second device pulls from server
+  const desktopPull = await api.get('/sync/pull');
+  const desktopCash = desktopPull.data.accounts.find((a) => a.localId === cashAccId);
+  assert.equal(desktopCash.balance, 2865);
+
+  // 1,280 expenses remain in transaction history without duplication
+  const totalExpenses = desktopPull.data.transactions
+    .filter((t) => t.type === 'expense')
+    .reduce((sum, t) => sum + t.amount, 0);
+  assert.equal(totalExpenses, 1280);
+  assert.equal(desktopPull.data.transactions.length, 2);
+
+  // 5. Retrying sync does not duplicate transactions or apply expenses twice
+  await api.post('/transactions/sync', { records: txRecords });
+  assert.equal(server.transactions.size, 2);
+  assert.equal(server.accounts.get(cashAccId).balance, 2865);
 });
