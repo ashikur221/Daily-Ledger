@@ -104,4 +104,59 @@ test.describe('Batch 2B-1 — Real MongoDB 8.0 Replica Set Sync Contract Tests',
     const accB = await Account.findOne({ userId: userB, localId: 'cash-2b1' });
     assert.equal(accB, null);
   });
+
+  test('3. Sequential & concurrent duplicate create are idempotent; conflicting create returns 409', async () => {
+    const beforeBal = (await Account.findOne({ userId: userA, localId: 'cash-2b1' })).balance;
+
+    // Sequential duplicate create with identical payload
+    const seq1 = await applyAtomicTransaction({
+      userId: userA,
+      txData: { localId: 'tx-2b1-dup', type: 'expense', amount: 75, account: 'Cash in Hand', date: new Date() },
+      operation: 'create',
+      protocolVersion: 2,
+    });
+    const seq2 = await applyAtomicTransaction({
+      userId: userA,
+      txData: { localId: 'tx-2b1-dup', type: 'expense', amount: 75, account: 'Cash in Hand', date: new Date() },
+      operation: 'create',
+      protocolVersion: 2,
+    });
+    assert.equal(seq1.deduplicated, false);
+    assert.equal(seq2.deduplicated, true);
+    assert.equal(await BalanceLedger.countDocuments({ userId: userA, txLocalId: 'tx-2b1-dup' }), 1);
+    assert.equal((await Account.findOne({ userId: userA, localId: 'cash-2b1' })).balance, beforeBal - 75);
+
+    // Conflicting create with same localId but different amount -> 409 REVISION_CONFLICT
+    await assert.rejects(
+      () =>
+        applyAtomicTransaction({
+          userId: userA,
+          txData: { localId: 'tx-2b1-dup', type: 'expense', amount: 999, account: 'Cash in Hand', date: new Date() },
+          operation: 'create',
+          protocolVersion: 2,
+        }),
+      (err) => err instanceof ConflictError && err.status === 409 && err.code === 'REVISION_CONFLICT'
+    );
+    assert.equal((await Account.findOne({ userId: userA, localId: 'cash-2b1' })).balance, beforeBal - 75);
+
+    // Concurrent duplicate create
+    const [c1, c2] = await Promise.all([
+      applyAtomicTransaction({
+        userId: userA,
+        txData: { localId: 'tx-2b1-conc', type: 'expense', amount: 25, account: 'Cash in Hand', date: new Date() },
+        operation: 'create',
+        protocolVersion: 2,
+      }),
+      applyAtomicTransaction({
+        userId: userA,
+        txData: { localId: 'tx-2b1-conc', type: 'expense', amount: 25, account: 'Cash in Hand', date: new Date() },
+        operation: 'create',
+        protocolVersion: 2,
+      }),
+    ]);
+    assert.ok(c1.transaction);
+    assert.ok(c2.transaction);
+    assert.equal(await BalanceLedger.countDocuments({ userId: userA, txLocalId: 'tx-2b1-conc' }), 1);
+    assert.equal((await Account.findOne({ userId: userA, localId: 'cash-2b1' })).balance, beforeBal - 100);
+  });
 });

@@ -17,6 +17,19 @@ class ConflictError extends Error {
   }
 }
 
+function isSameFinancialPayload(existing, incoming) {
+  return (
+    existing.type === incoming.type &&
+    Number(existing.amount) === Number(incoming.amount) &&
+    String(existing.account || '') === String(incoming.account || '') &&
+    String(existing.toAccount || '') === String(incoming.toAccount || '') &&
+    (existing.accountLocalId || null) === (incoming.accountLocalId || null) &&
+    (existing.toAccountLocalId || null) === (incoming.toAccountLocalId || null) &&
+    String(existing.category || '') === String(incoming.category || '') &&
+    String(existing.note || '') === String(incoming.note || '')
+  );
+}
+
 function computeTxEffects(tx) {
   if (!tx || tx.isDeleted) return [];
   const amount = Number(tx.amount) || 0;
@@ -86,6 +99,17 @@ async function applyAtomicTransaction({
       const existing = await TxModel.findOne({ userId, localId: txData.localId }).session(session);
 
       if (existing) {
+        if (operation === 'create' && (expectedRevision === undefined || expectedRevision === null)) {
+          if (!existing.isDeleted && isSameFinancialPayload(existing, txData)) {
+            result = { transaction: existing, revision: existing.revision, deduplicated: true };
+            return;
+          }
+          throw new ConflictError(
+            'Duplicate localId with conflicting transaction payload',
+            'REVISION_CONFLICT',
+            existing
+          );
+        }
         if (existing.isDeleted && operation !== 'delete') {
           throw new ConflictError('Cannot modify a deleted transaction tombstone', 'TOMBSTONE_FINAL', existing);
         }
