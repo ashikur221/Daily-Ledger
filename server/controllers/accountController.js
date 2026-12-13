@@ -1,4 +1,5 @@
 const Account = require('../models/Account');
+const { parseProtocolVersion } = require('../middleware/ledgerWriteMode');
 
 const getAccounts = async (req, res) => {
   try {
@@ -111,6 +112,8 @@ const syncAccounts = async (req, res) => {
     const { records } = req.body;
     if (!Array.isArray(records)) return res.status(400).json({ message: 'records array required' });
 
+    const protocolVersion = parseProtocolVersion(req);
+    let upgradeRequired = false;
     const conflicts = [];
     const results = await Promise.allSettled(
       records.map(async (rec) => {
@@ -143,6 +146,8 @@ const syncAccounts = async (req, res) => {
         // Never overwrite balance for ledger_derived or quarantined accounts
         if (!existing || existing.balanceMode === 'snapshot') {
           setFields.balance = Number(balance) || 0;
+        } else if (protocolVersion < 2) {
+          upgradeRequired = true;
         }
 
         if (!existing) {
@@ -162,7 +167,12 @@ const syncAccounts = async (req, res) => {
     );
 
     const synced = results.filter((r) => r.status === 'fulfilled' && r.value).map((r) => r.value.localId);
-    res.json({ synced, failed: results.filter((r) => r.status === 'rejected').length, conflicts });
+    res.json({
+      synced,
+      failed: results.filter((r) => r.status === 'rejected').length,
+      conflicts,
+      ...(upgradeRequired ? { upgradeRequired: true, minProtocolVersion: 2 } : {}),
+    });
   } catch (err) {
     res.status(500).json({ message: 'Sync error' });
   }

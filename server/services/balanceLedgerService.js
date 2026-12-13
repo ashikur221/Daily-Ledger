@@ -3,6 +3,8 @@ const mongoose = require('mongoose');
 const Account = require('../models/Account');
 const Transaction = require('../models/Transaction');
 const BalanceLedger = require('../models/BalanceLedger');
+const UploadReceipt = require('../models/UploadReceipt');
+const DeviceSyncState = require('../models/DeviceSyncState');
 
 class ConflictError extends Error {
   constructor(message, code, serverRecord = null) {
@@ -65,12 +67,16 @@ async function applyAtomicTransaction({
   txData,
   operation = 'upsert', // 'create' | 'update' | 'delete' | 'upsert'
   expectedRevision = undefined,
+  protocolVersion = 2,
+  deviceId = null,
   deps = {},
 }) {
   const conn = deps.mongoose || mongoose;
   const TxModel = deps.Transaction || Transaction;
   const AccModel = deps.Account || Account;
   const LedgerModel = deps.BalanceLedger || BalanceLedger;
+  const ReceiptModel = deps.UploadReceipt || UploadReceipt;
+  const DeviceModel = deps.DeviceSyncState || DeviceSyncState;
 
   const session = await conn.startSession();
   let result = null;
@@ -94,6 +100,27 @@ async function applyAtomicTransaction({
 
       const nextRevision = existing ? existing.revision + 1 : 1;
       const isDelete = operation === 'delete' || Boolean(txData.isDeleted);
+
+      // Check if any target account is ledger_derived/quarantined and client is legacy (< v2)
+      const draftEffects = computeTxEffects({
+        type: txData.type ?? existing?.type,
+        amount: txData.amount ?? existing?.amount,
+        account: txData.account ?? existing?.account,
+        toAccount: txData.toAccount ?? existing?.toAccount,
+        accountLocalId: txData.accountLocalId ?? existing?.accountLocalId,
+        toAccountLocalId: txData.toAccountLocalId ?? existing?.toAccountLocalId,
+        isDeleted: false,
+      });
+      let isPreCutoverPendingReview = false;
+      if (Number(protocolVersion) < 2) {
+        for (const eff of draftEffects) {
+          const targetAcc = await resolveAccount({ userId, accountRef: eff.accountRef, session, AccountModel: AccModel });
+          if (targetAcc && (targetAcc.balanceMode === 'ledger_derived' || targetAcc.balanceMode === 'quarantined')) {
+            isPreCutoverPendingReview = true;
+            break;
+          }
+        }
+      }
 
       // Reverse any prior active ledger events for this transaction on update/delete
       if (existing) {
@@ -164,13 +191,43 @@ async function applyAtomicTransaction({
             clientUpdatedAt: txData.clientUpdatedAt ?? new Date(),
             isDeleted: isDelete,
             revision: nextRevision,
-            ledgerStatus: 'ledger_applied',
+            ledgerStatus: isPreCutoverPendingReview ? 'pre_cutover_pending_review' : 'ledger_applied',
           },
         },
         { upsert: true, new: true, setDefaultsOnInsert: true, session }
       );
 
-      if (!isDelete) {
+      // Create durable UploadReceipt + transition DeviceSyncState reportedPendingRefs atomically
+      const existingReceipt = await ReceiptModel.findOne({
+        userId,
+        localId: updatedTx.localId,
+        txRevision: nextRevision,
+      }).session(session);
+
+      let receipt = existingReceipt;
+      if (!receipt) {
+        const createdReceipts = await ReceiptModel.create(
+          [{ userId, localId: updatedTx.localId, deviceId: deviceId || null, txRevision: nextRevision }],
+          { session }
+        );
+        receipt = createdReceipts[0];
+      }
+
+      if (DeviceModel && typeof DeviceModel.updateMany === 'function') {
+        await DeviceModel.updateMany(
+          { userId, 'reportedPendingRefs.localId': updatedTx.localId },
+          {
+            $set: {
+              'reportedPendingRefs.$[elem].state': 'uploaded',
+              'reportedPendingRefs.$[elem].uploadedAt': new Date(),
+              'reportedPendingRefs.$[elem].receiptId': receipt?._id || null,
+            },
+          },
+          { arrayFilters: [{ 'elem.localId': updatedTx.localId }], session }
+        );
+      }
+
+      if (!isDelete && !isPreCutoverPendingReview) {
         const effects = computeTxEffects(updatedTx);
         for (const eff of effects) {
           const acc = await resolveAccount({ userId, accountRef: eff.accountRef, session, AccountModel: AccModel });

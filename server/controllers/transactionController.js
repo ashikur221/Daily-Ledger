@@ -1,6 +1,7 @@
 const Transaction = require('../models/Transaction');
 const Account = require('../models/Account');
 const { applyAtomicTransaction, ConflictError } = require('../services/balanceLedgerService');
+const { parseProtocolVersion } = require('../middleware/ledgerWriteMode');
 
 // GET /api/transactions
 // Query: ?page=1&limit=50&type=expense&account=bKash&startDate=&endDate=&search=
@@ -49,6 +50,8 @@ const createTransaction = async (req, res) => {
       userId: req.user._id,
       txData: req.body,
       operation: 'create',
+      protocolVersion: parseProtocolVersion(req),
+      deviceId: req.headers['x-device-id'] || req.body?.deviceId || null,
     });
 
     res.status(201).json({ transaction });
@@ -143,6 +146,9 @@ const syncTransactions = async (req, res) => {
     const conflicts = [];
     let failed = 0;
 
+    const protocolVersion = parseProtocolVersion(req);
+    const deviceId = req.headers['x-device-id'] || req.body?.deviceId || null;
+
     for (const r of records) {
       try {
         const { transaction } = await applyAtomicTransaction({
@@ -150,6 +156,8 @@ const syncTransactions = async (req, res) => {
           txData: r,
           operation: r.isDeleted ? 'delete' : 'upsert',
           expectedRevision: r.expectedRevision,
+          protocolVersion,
+          deviceId,
         });
         if (transaction) synced.push(transaction.localId);
       } catch (err) {

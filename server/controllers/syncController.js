@@ -1,6 +1,7 @@
 const Transaction = require('../models/Transaction');
 const Account = require('../models/Account');
 const Tool = require('../models/Tool');
+const { recordDeviceAck, DeviceAckError } = require('../services/deviceSyncService');
 
 /**
  * GET /api/sync/pull?since=<ISO_TIMESTAMP>
@@ -75,4 +76,24 @@ const pullDeltas = async (req, res) => {
   }
 };
 
-module.exports = { pullDeltas };
+const deviceAck = async (req, res) => {
+  try {
+    const result = await recordDeviceAck({
+      userId: req.user._id,
+      deviceId: req.body?.deviceId,
+      protocolVersion: req.body?.protocolVersion ?? req.headers['x-ledger-protocol-version'],
+      ackSeq: req.body?.ackSeq,
+      lastSyncAt: req.body?.lastSyncAt,
+      pendingCount: req.body?.pendingCount,
+      pendingTxRefs: req.body?.pendingTxRefs,
+    });
+    res.json(result);
+  } catch (err) {
+    if (err instanceof DeviceAckError || err?.status) {
+      return res.status(err.status).json({ code: err.code, message: err.message, ...(err.extra || {}) });
+    }
+    res.status(500).json({ message: 'Error recording device acknowledgement' });
+  }
+};
+
+module.exports = { pullDeltas, deviceAck };

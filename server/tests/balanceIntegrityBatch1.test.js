@@ -10,7 +10,7 @@ const Account = require('../models/Account');
  * Never touches any real or production MongoDB instance.
  */
 function createIsolatedHarness() {
-  const state = { accounts: [], transactions: [], ledger: [] };
+  const state = { accounts: [], transactions: [], ledger: [], receipts: [], devices: [] };
 
   const clone = (o) => JSON.parse(JSON.stringify(o));
   const match = (doc, q) =>
@@ -104,6 +104,8 @@ function createIsolatedHarness() {
       Account: AccountModel,
       Transaction: makeModel('transactions', ['localId']),
       BalanceLedger: makeModel('ledger', ['idempotencyKey', 'eventId']),
+      UploadReceipt: makeModel('receipts', []),
+      DeviceSyncState: { ...makeModel('devices', ['deviceId']), updateMany: async () => ({ modifiedCount: 0 }) },
     },
   };
 }
