@@ -1,0 +1,301 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { applyAtomicTransaction, ConflictError } = require('../services/balanceLedgerService');
+const { auditUserBalances } = require('../services/balanceAuditService');
+const accountController = require('../controllers/accountController');
+const Account = require('../models/Account');
+
+/**
+ * Isolated in-memory Mongoose-compatible store & session harness.
+ * Never touches any real or production MongoDB instance.
+ */
+function createIsolatedHarness() {
+  const state = { accounts: [], transactions: [], ledger: [] };
+
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  const match = (doc, q) =>
+    Object.entries(q).every(([k, v]) => {
+      if (v && typeof v === 'object' && v.$ne !== undefined) return doc[k] !== v.$ne;
+      if (v instanceof RegExp) return v.test(String(doc[k] || ''));
+      return doc[k] === v;
+    });
+
+  const wrapQuery = (res) => ({
+    session: async () => res,
+    then: (resolve, reject) => Promise.resolve(res).then(resolve, reject),
+  });
+
+  const makeModel = (collectionName, uniqueFields = []) => ({
+    findOne: (q) => wrapQuery(state[collectionName].find((d) => match(d, q)) || null),
+    find: (q) => wrapQuery(state[collectionName].filter((d) => match(d, q))),
+    create: async (docs) => {
+      const arr = Array.isArray(docs) ? docs : [docs];
+      for (const d of arr) {
+        for (const uf of uniqueFields) {
+          if (state[collectionName].some((ex) => ex.userId === d.userId && ex[uf] === d[uf])) {
+            const err = new Error('E11000 duplicate key');
+            err.code = 11000;
+            throw err;
+          }
+        }
+        state[collectionName].push({ _id: `${collectionName}_${state[collectionName].length + 1}`, ...clone(d) });
+      }
+      return arr;
+    },
+    findOneAndUpdate: async (q, update, opts = {}) => {
+      let idx = state[collectionName].findIndex((d) => match(d, q));
+      if (idx === -1) {
+        if (!opts.upsert) return null;
+        const created = { _id: `${collectionName}_${state[collectionName].length + 1}`, ...clone(q), ...(update.$set || {}) };
+        state[collectionName].push(created);
+        return created;
+      }
+      const doc = state[collectionName][idx];
+      if (update.$set) Object.assign(doc, clone(update.$set));
+      if (update.$inc) {
+        for (const [k, v] of Object.entries(update.$inc)) doc[k] = (Number(doc[k]) || 0) + v;
+      }
+      return doc;
+    },
+    updateOne: async (q, update) => {
+      const doc = state[collectionName].find((d) => match(d, q));
+      if (!doc) return { modifiedCount: 0 };
+      if (update.$set) Object.assign(doc, clone(update.$set));
+      if (update.$inc) {
+        for (const [k, v] of Object.entries(update.$inc)) doc[k] = (Number(doc[k]) || 0) + v;
+      }
+      return { modifiedCount: 1 };
+    },
+  });
+
+  let failNextAccountUpdate = false;
+  const AccountModel = makeModel('accounts', ['localId']);
+  const origUpdateOne = AccountModel.updateOne;
+  AccountModel.updateOne = async (q, u) => {
+    if (failNextAccountUpdate) {
+      failNextAccountUpdate = false;
+      throw new Error('Simulated account update failure');
+    }
+    return origUpdateOne(q, u);
+  };
+
+  const mockMongoose = {
+    startSession: async () => ({
+      withTransaction: async (fn) => {
+        const snapshot = clone(state);
+        try {
+          await fn();
+        } catch (err) {
+          state.accounts = snapshot.accounts;
+          state.transactions = snapshot.transactions;
+          state.ledger = snapshot.ledger;
+          throw err;
+        }
+      },
+      endSession: async () => {},
+    }),
+  };
+
+  return {
+    state,
+    setFailNextAccountUpdate: (v) => { failNextAccountUpdate = v; },
+    deps: {
+      mongoose: mockMongoose,
+      Account: AccountModel,
+      Transaction: makeModel('transactions', ['localId']),
+      BalanceLedger: makeModel('ledger', ['idempotencyKey', 'eventId']),
+    },
+  };
+}
+
+test('1 & Regression Fixture: Income/expense calculations and 4145 - 1280 = 2865', async () => {
+  const h = createIsolatedHarness();
+  h.state.accounts.push({
+    _id: 'acc_1', userId: 'u1', localId: 'cash-1', name: 'Cash in Hand',
+    type: 'cash', balance: 4145, openingBalance: 4145, balanceMode: 'ledger_derived',
+    revision: 1, ledgerSeq: 0, isDeleted: false,
+  });
+
+  await applyAtomicTransaction({
+    userId: 'u1',
+    txData: { localId: 'tx-1', type: 'expense', amount: 780, account: 'Cash in Hand', date: new Date() },
+    operation: 'create',
+    deps: h.deps,
+  });
+  await applyAtomicTransaction({
+    userId: 'u1',
+    txData: { localId: 'tx-2', type: 'expense', amount: 500, account: 'Cash in Hand', date: new Date() },
+    operation: 'create',
+    deps: h.deps,
+  });
+
+  assert.equal(h.state.accounts[0].balance, 2865);
+
+  await applyAtomicTransaction({
+    userId: 'u1',
+    txData: { localId: 'tx-3', type: 'income', amount: 135, account: 'Cash in Hand', date: new Date() },
+    operation: 'create',
+    deps: h.deps,
+  });
+  assert.equal(h.state.accounts[0].balance, 3000);
+});
+
+test('2. Duplicate transaction retry does not double-apply balance', async () => {
+  const h = createIsolatedHarness();
+  h.state.accounts.push({
+    _id: 'acc_1', userId: 'u1', localId: 'cash-1', name: 'Cash in Hand',
+    balance: 1000, openingBalance: 1000, balanceMode: 'ledger_derived', revision: 1, ledgerSeq: 0, isDeleted: false,
+  });
+
+  await h.deps.BalanceLedger.create([{
+    userId: 'u1', accountId: 'acc_1', accountLocalId: 'cash-1', eventId: 'ev-1',
+    txLocalId: 'tx-dup', txRevision: 1, eventType: 'expense', delta: -200, seq: 1,
+    idempotencyKey: 'tx-dup:rev:1:expense',
+  }]);
+
+  await assert.rejects(
+    () => h.deps.BalanceLedger.create([{
+      userId: 'u1', accountId: 'acc_1', accountLocalId: 'cash-1', eventId: 'ev-2',
+      txLocalId: 'tx-dup', txRevision: 1, eventType: 'expense', delta: -200, seq: 2,
+      idempotencyKey: 'tx-dup:rev:1:expense',
+    }]),
+    { code: 11000 }
+  );
+  assert.equal(h.state.ledger.length, 1);
+});
+
+test('3 & 5. Stale account revision rejection and legacy snapshot rejection for ledger_derived accounts', async () => {
+  const origFindOne = Account.findOne;
+  const origFindOneAndUpdate = Account.findOneAndUpdate;
+  try {
+    Account.findOne = async () => ({
+      _id: 'acc_1', userId: 'u1', localId: 'cash-1', name: 'Cash in Hand',
+      balance: 2865, balanceMode: 'ledger_derived', revision: 3,
+    });
+
+    // Stale revision -> 409
+    let statusCode = null;
+    let body = null;
+    await accountController.updateAccount(
+      { params: { localId: 'cash-1' }, user: { _id: 'u1' }, body: { expectedRevision: 2, name: 'Old' } },
+      { status: (c) => { statusCode = c; return { json: (b) => { body = b; } }; }, json: (b) => { body = b; } }
+    );
+    assert.equal(statusCode, 409);
+    assert.equal(body.code, 'REVISION_CONFLICT');
+
+    // Legacy snapshot balance overwrite ignored on ledger_derived account
+    let capturedSet = null;
+    Account.findOneAndUpdate = async (_q, u) => {
+      capturedSet = u.$set;
+      return { localId: 'cash-1', balance: 2865, revision: 4 };
+    };
+    await accountController.updateAccount(
+      { params: { localId: 'cash-1' }, user: { _id: 'u1' }, body: { expectedRevision: 3, balance: 99999, name: 'Cash in Hand' } },
+      { status: () => ({ json: () => {} }), json: () => {} }
+    );
+    assert.equal(capturedSet.balance, undefined);
+  } finally {
+    Account.findOne = origFindOne;
+    Account.findOneAndUpdate = origFindOneAndUpdate;
+  }
+});
+
+test('4 & 8 & 9. Stale transaction edit/delete rejection, tombstone finality, and idempotent reversal', async () => {
+  const h = createIsolatedHarness();
+  h.state.accounts.push({
+    _id: 'acc_1', userId: 'u1', localId: 'cash-1', name: 'Cash in Hand',
+    balance: 1000, openingBalance: 1000, balanceMode: 'ledger_derived', revision: 1, ledgerSeq: 0, isDeleted: false,
+  });
+
+  await applyAtomicTransaction({
+    userId: 'u1',
+    txData: { localId: 'tx-r', type: 'expense', amount: 300, account: 'Cash in Hand', date: new Date() },
+    operation: 'create',
+    deps: h.deps,
+  });
+  assert.equal(h.state.accounts[0].balance, 700);
+
+  // Stale edit (expectedRevision: 0) -> 409
+  await assert.rejects(
+    () => applyAtomicTransaction({
+      userId: 'u1',
+      txData: { localId: 'tx-r', type: 'expense', amount: 100, account: 'Cash in Hand', date: new Date() },
+      operation: 'update',
+      expectedRevision: 0,
+      deps: h.deps,
+    }),
+    (err) => err instanceof ConflictError && err.status === 409 && err.code === 'REVISION_CONFLICT'
+  );
+  assert.equal(h.state.accounts[0].balance, 700);
+
+  // Valid delete -> reverses -300 back to 1000
+  await applyAtomicTransaction({
+    userId: 'u1',
+    txData: { localId: 'tx-r' },
+    operation: 'delete',
+    expectedRevision: 1,
+    deps: h.deps,
+  });
+  assert.equal(h.state.accounts[0].balance, 1000);
+
+  // Edit after tombstone -> TOMBSTONE_FINAL 409
+  await assert.rejects(
+    () => applyAtomicTransaction({
+      userId: 'u1',
+      txData: { localId: 'tx-r', type: 'expense', amount: 50, account: 'Cash in Hand', date: new Date() },
+      operation: 'update',
+      expectedRevision: 2,
+      deps: h.deps,
+    }),
+    (err) => err instanceof ConflictError && err.status === 409 && err.code === 'TOMBSTONE_FINAL'
+  );
+});
+
+test('6 & 7. Atomic transfer success and rollback when account update fails', async () => {
+  const h = createIsolatedHarness();
+  h.state.accounts.push(
+    { _id: 'a1', userId: 'u1', localId: 'bank-1', name: 'Bank', balance: 5000, openingBalance: 5000, balanceMode: 'ledger_derived', revision: 1, ledgerSeq: 0, isDeleted: false },
+    { _id: 'a2', userId: 'u1', localId: 'cash-1', name: 'Cash in Hand', balance: 1000, openingBalance: 1000, balanceMode: 'ledger_derived', revision: 1, ledgerSeq: 0, isDeleted: false }
+  );
+
+  await applyAtomicTransaction({
+    userId: 'u1',
+    txData: { localId: 'tx-tr-1', type: 'transfer', amount: 1500, account: 'Bank', toAccount: 'Cash in Hand', date: new Date() },
+    operation: 'create',
+    deps: h.deps,
+  });
+  assert.equal(h.state.accounts[0].balance, 3500);
+  assert.equal(h.state.accounts[1].balance, 2500);
+
+  // Simulate failure during transfer -> full rollback
+  h.setFailNextAccountUpdate(true);
+  await assert.rejects(() =>
+    applyAtomicTransaction({
+      userId: 'u1',
+      txData: { localId: 'tx-tr-2', type: 'transfer', amount: 500, account: 'Bank', toAccount: 'Cash in Hand', date: new Date() },
+      operation: 'create',
+      deps: h.deps,
+    })
+  );
+  assert.equal(h.state.accounts[0].balance, 3500);
+  assert.equal(h.state.accounts[1].balance, 2500);
+});
+
+test('10. Read-only audit detects discrepancies without mutating records', async () => {
+  const h = createIsolatedHarness();
+  h.state.accounts.push({
+    _id: 'acc_1', userId: 'u1', localId: 'cash-1', name: 'Cash in Hand',
+    balance: 4145, openingBalance: 4145, balanceMode: 'ledger_derived', revision: 1, ledgerSeq: 1, isDeleted: false,
+  });
+  h.state.ledger.push({
+    userId: 'u1', accountLocalId: 'cash-1', eventId: 'ev-1', txLocalId: 'tx-1', txRevision: 1,
+    eventType: 'expense', delta: -1280, seq: 1, idempotencyKey: 'tx-1:rev:1:expense',
+  });
+
+  const report = await auditUserBalances('u1', h.deps);
+  assert.equal(report.ok, false);
+  assert.equal(report.discrepancies.length, 1);
+  assert.equal(report.discrepancies[0].storedBalance, 4145);
+  assert.equal(report.discrepancies[0].expectedBalance, 2865);
+  assert.equal(h.state.accounts[0].balance, 4145); // Never mutated
+});

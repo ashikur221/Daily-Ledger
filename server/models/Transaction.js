@@ -61,10 +61,30 @@ const transactionSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
-    // Timestamp from the client device (used for conflict resolution)
+    // Timestamp from the client device (used for display/audit, not conflict authority)
     clientUpdatedAt: {
       type: Date,
       default: null,
+    },
+    revision: {
+      type: Number,
+      default: 1,
+      min: 1,
+    },
+    accountLocalId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    toAccountLocalId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    ledgerStatus: {
+      type: String,
+      enum: ['legacy', 'historical_baseline', 'ledger_applied', 'pre_cutover_pending_review'],
+      default: 'legacy',
     },
   },
   { timestamps: true }

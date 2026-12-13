@@ -62,16 +62,48 @@ const createTransaction = async (req, res) => {
 const updateTransaction = async (req, res) => {
   try {
     const { localId } = req.params;
-    const updates = req.body;
+    const updates = { ...req.body };
+    const expectedRevision = updates.expectedRevision;
     delete updates.userId; // never allow changing owner
+    delete updates.expectedRevision;
+    delete updates.revision;
+
+    const existing = await Transaction.findOne({ userId: req.user._id, localId });
+    if (!existing) return res.status(404).json({ message: 'Transaction not found' });
+
+    if (existing.isDeleted) {
+      return res.status(409).json({
+        code: 'TOMBSTONE_FINAL',
+        message: 'Cannot modify a deleted transaction tombstone',
+        serverRecord: existing,
+        serverRevision: existing.revision,
+      });
+    }
+
+    if (expectedRevision !== undefined && existing.revision !== Number(expectedRevision)) {
+      return res.status(409).json({
+        code: 'REVISION_CONFLICT',
+        message: 'Transaction revision conflict',
+        serverRecord: existing,
+        serverRevision: existing.revision,
+      });
+    }
 
     const transaction = await Transaction.findOneAndUpdate(
-      { userId: req.user._id, localId },
-      { $set: { ...updates, clientUpdatedAt: new Date() } },
+      { userId: req.user._id, localId, revision: existing.revision },
+      { $set: { ...updates, clientUpdatedAt: new Date() }, $inc: { revision: 1 } },
       { new: true }
     );
 
-    if (!transaction) return res.status(404).json({ message: 'Transaction not found' });
+    if (!transaction) {
+      const latest = await Transaction.findOne({ userId: req.user._id, localId });
+      return res.status(409).json({
+        code: 'REVISION_CONFLICT',
+        message: 'Transaction revision conflict',
+        serverRecord: latest,
+        serverRevision: latest?.revision ?? null,
+      });
+    }
     res.json({ transaction });
   } catch (err) {
     res.status(500).json({ message: 'Error updating transaction' });
@@ -82,15 +114,28 @@ const updateTransaction = async (req, res) => {
 const deleteTransaction = async (req, res) => {
   try {
     const { localId } = req.params;
+    const expectedRevision = req.body?.expectedRevision ?? req.query?.expectedRevision;
+
+    const existing = await Transaction.findOne({ userId: req.user._id, localId });
+    if (!existing) return res.status(404).json({ message: 'Transaction not found' });
+
+    if (expectedRevision !== undefined && existing.revision !== Number(expectedRevision)) {
+      return res.status(409).json({
+        code: 'REVISION_CONFLICT',
+        message: 'Transaction revision conflict',
+        serverRecord: existing,
+        serverRevision: existing.revision,
+      });
+    }
 
     const transaction = await Transaction.findOneAndUpdate(
-      { userId: req.user._id, localId },
-      { $set: { isDeleted: true } },
+      { userId: req.user._id, localId, revision: existing.revision },
+      { $set: { isDeleted: true }, $inc: { revision: 1 } },
       { new: true }
     );
 
-    if (!transaction) return res.status(404).json({ message: 'Transaction not found' });
-    res.json({ message: 'Transaction deleted' });
+    if (!transaction) return res.status(409).json({ code: 'REVISION_CONFLICT', message: 'Transaction revision conflict' });
+    res.json({ message: 'Transaction deleted', transaction });
   } catch (err) {
     res.status(500).json({ message: 'Error deleting transaction' });
   }
