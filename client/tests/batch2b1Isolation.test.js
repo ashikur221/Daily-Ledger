@@ -28,6 +28,6 @@ test('syncService.js implements userId scoping, syncEpoch fencing, and preserves
 
 test('AuthContext.jsx uses canonical MongoDB _id for getUserKey and binds setActiveUserId', () => {
   const src = fs.readFileSync(path.join(CLIENT_SRC, 'context/AuthContext.jsx'), 'utf8');
-  assert.match(src, /const getUserKey = \(u\) => String\(u\?_id \|\| u\?\.id \|\| ''\)/);
+  assert.match(src, /const getUserKey = \(u\) => String\(u\?\._id \|\| u\?\.id \|\| ''\)/);
   assert.match(src, /setActiveUserId\(newKey\)/);
 });
