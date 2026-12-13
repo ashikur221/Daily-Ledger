@@ -333,6 +333,7 @@ test('12. Outer E11000 recovery returns canonical existing transaction without d
     userId: 'u1',
     txData: { localId: 'tx-race', type: 'expense', amount: 100, account: 'Cash in Hand', date: new Date() },
     operation: 'create',
+    expectedRevision: 1,
     deps: h.deps,
   });
 

@@ -124,9 +124,15 @@ const syncAccounts = async (req, res) => {
         } = rec;
 
         const existing = await Account.findOne({ userId: req.user._id, localId });
-        if (existing && expectedRevision !== undefined && existing.revision !== Number(expectedRevision)) {
-          conflicts.push({ localId, code: 'REVISION_CONFLICT', serverRevision: existing.revision, serverRecord: existing });
-          throw new Error('REVISION_CONFLICT');
+        if (existing) {
+          if (protocolVersion >= 2 && (expectedRevision === undefined || expectedRevision === null)) {
+            conflicts.push({ localId, code: 'REVISION_CONFLICT', serverRevision: existing.revision, serverRecord: existing });
+            throw new Error('REVISION_CONFLICT');
+          }
+          if (expectedRevision !== undefined && expectedRevision !== null && existing.revision !== Number(expectedRevision)) {
+            conflicts.push({ localId, code: 'REVISION_CONFLICT', serverRevision: existing.revision, serverRecord: existing });
+            throw new Error('REVISION_CONFLICT');
+          }
         }
 
         const setFields = {
@@ -166,9 +172,17 @@ const syncAccounts = async (req, res) => {
       })
     );
 
-    const synced = results.filter((r) => r.status === 'fulfilled' && r.value).map((r) => r.value.localId);
+    const fulfilled = results.filter((r) => r.status === 'fulfilled' && r.value).map((r) => r.value);
+    const synced = fulfilled.map((acc) => acc.localId);
+    const syncedItems = fulfilled.map((acc) => ({
+      localId: acc.localId,
+      revision: acc.revision,
+      deduplicated: false,
+      serverRecord: acc,
+    }));
     res.json({
       synced,
+      syncedItems,
       failed: results.filter((r) => r.status === 'rejected').length,
       conflicts,
       ...(upgradeRequired ? { upgradeRequired: true, minProtocolVersion: 2 } : {}),

@@ -3,18 +3,31 @@ import api from './api';
 
 const LAST_SYNC_KEY = 'daily_ledger_last_sync_time';
 
+let _activeUserId = null;
+let _syncEpoch = 0;
+
+export const setActiveUserId = (userId) => {
+  const next = userId ? String(userId) : null;
+  if (_activeUserId !== next) {
+    _syncEpoch += 1;
+    _activeUserId = next;
+  }
+};
+
+export const getActiveUserId = () => _activeUserId;
+export const getSyncEpoch = () => _syncEpoch;
+export const bumpSyncEpoch = () => {
+  _syncEpoch += 1;
+  return _syncEpoch;
+};
+
 /**
- * Clear all local user-scoped IndexedDB tables and sync metadata
- * to prevent cross-account data leakage when switching accounts.
+ * Fence in-flight syncs and clear session-level sync cursor without
+ * deleting any user's pending syncQueue or unresolved syncConflicts.
  */
 export const clearLocalUserData = async () => {
-  await Promise.all([
-    db.transactions.clear(),
-    db.accounts.clear(),
-    db.tools.clear(),
-    db.syncQueue.clear(),
-    db.notifications.clear(),
-  ]);
+  bumpSyncEpoch();
+  setActiveUserId(null);
   localStorage.removeItem(LAST_SYNC_KEY);
   window.dispatchEvent(new CustomEvent('daily_ledger:data_updated', { detail: { cleared: true } }));
   window.dispatchEvent(new CustomEvent('daily_ledger:notifications_updated'));
@@ -24,7 +37,11 @@ export const clearLocalUserData = async () => {
  * 1. PUSH: Flush local changes to the server
  */
 export const flushSyncQueue = async () => {
-  const pending = await db.syncQueue.toArray();
+  const myUserId = getActiveUserId();
+  const myEpoch = getSyncEpoch();
+  if (!myUserId) return { synced: 0, failed: 0 };
+
+  const pending = await db.syncQueue.where('userId').equals(myUserId).toArray();
   if (pending.length === 0) return { synced: 0, failed: 0 };
 
   const byEntity = pending.reduce((acc, item) => {
@@ -37,29 +54,56 @@ export const flushSyncQueue = async () => {
   let totalFailed = 0;
 
   for (const [entity, items] of Object.entries(byEntity)) {
+    if (myEpoch !== getSyncEpoch() || myUserId !== getActiveUserId()) {
+      return { synced: totalSynced, failed: totalFailed, aborted: true };
+    }
     try {
       const records = await Promise.all(
         items.map(async (item) => {
           const record = await db[entity].get(item.localId);
-          return record || null;
+          if (!record) return null;
+          return {
+            ...record,
+            expectedRevision: record.baseRevision ?? record.revision ?? null,
+          };
         })
       );
 
       const validRecords = records.filter(Boolean);
       if (validRecords.length === 0) continue;
 
-      const { data } = await api.post(`/${entity}/sync`, { records: validRecords });
+      const { data } = await api.post(
+        `/${entity}/sync`,
+        { records: validRecords },
+        { headers: { 'X-Ledger-Protocol-Version': '2' } }
+      );
 
+      // Fence: discard stale response if user logged out or switched accounts while in flight
+      if (myEpoch !== getSyncEpoch() || myUserId !== getActiveUserId()) {
+        return { synced: totalSynced, failed: totalFailed, aborted: true };
+      }
+
+      const itemByLocalId = new Map((data.syncedItems || []).map((si) => [si.localId, si]));
       await Promise.all(
         (data.synced || []).map(async (localId) => {
-          await db[entity].update(localId, { synced: true });
-          await db.syncQueue.where({ entity, localId }).delete();
+          const si = itemByLocalId.get(localId);
+          const patch = { synced: true };
+          if (si?.revision !== undefined) {
+            patch.revision = si.revision;
+            patch.baseRevision = si.revision;
+            patch.localEditCount = 0;
+          }
+          await db[entity].update(localId, patch);
+          await db.syncQueue.where({ userId: myUserId, entity, localId }).delete();
         })
       );
 
       totalSynced += (data.synced || []).length;
       totalFailed += data.failed || 0;
     } catch (err) {
+      if (myEpoch !== getSyncEpoch() || myUserId !== getActiveUserId()) {
+        return { synced: totalSynced, failed: totalFailed, aborted: true };
+      }
       await Promise.all(
         items.map((item) =>
           db.syncQueue.update(item.id, { retries: (item.retries || 0) + 1 })
@@ -174,9 +218,12 @@ let autoFlushTimer = null;
 /**
  * Queue a record to be synced upstream and auto-flush in background if online
  */
-export const queueSync = async (entity, localId) => {
-  await db.syncQueue.where({ entity, localId }).delete();
-  await db.syncQueue.add({ entity, localId, operation: 'upsert', retries: 0, createdAt: new Date() });
+export const queueSync = async (entity, localId, operation = 'upsert') => {
+  const myUserId = getActiveUserId();
+  if (!myUserId) return;
+
+  await db.syncQueue.where({ userId: myUserId, entity, localId }).delete();
+  await db.syncQueue.add({ userId: myUserId, entity, localId, operation, retries: 0, createdAt: new Date() });
 
   if (typeof navigator !== 'undefined' && navigator.onLine) {
     if (autoFlushTimer) clearTimeout(autoFlushTimer);
@@ -190,10 +237,12 @@ export const queueSync = async (entity, localId) => {
 };
 
 /**
- * Get count of pending sync records
+ * Get count of pending sync records for the active user
  */
 export const getPendingCount = async () => {
-  return db.syncQueue.count();
+  const myUserId = getActiveUserId();
+  if (!myUserId) return 0;
+  return db.syncQueue.where('userId').equals(myUserId).count();
 };
 
 /**

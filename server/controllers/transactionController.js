@@ -143,6 +143,7 @@ const syncTransactions = async (req, res) => {
     }
 
     const synced = [];
+    const syncedItems = [];
     const conflicts = [];
     let failed = 0;
 
@@ -151,7 +152,7 @@ const syncTransactions = async (req, res) => {
 
     for (const r of records) {
       try {
-        const { transaction } = await applyAtomicTransaction({
+        const { transaction, revision, deduplicated } = await applyAtomicTransaction({
           userId: req.user._id,
           txData: r,
           operation: r.isDeleted ? 'delete' : 'upsert',
@@ -159,7 +160,16 @@ const syncTransactions = async (req, res) => {
           protocolVersion,
           deviceId,
         });
-        if (transaction) synced.push(transaction.localId);
+        if (transaction) {
+          synced.push(transaction.localId);
+          syncedItems.push({
+            localId: transaction.localId,
+            revision: revision ?? transaction.revision,
+            deduplicated: Boolean(deduplicated),
+            serverRecord: transaction,
+            ledgerStatus: transaction.ledgerStatus,
+          });
+        }
       } catch (err) {
         failed += 1;
         if (err instanceof ConflictError || err?.status === 409) {
@@ -173,7 +183,7 @@ const syncTransactions = async (req, res) => {
       }
     }
 
-    res.json({ synced, failed, conflicts });
+    res.json({ synced, syncedItems, failed, conflicts });
   } catch (err) {
     res.status(500).json({ message: 'Sync error' });
   }

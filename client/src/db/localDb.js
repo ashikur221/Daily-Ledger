@@ -21,4 +21,33 @@ db.version(2).stores({
   notifications: 'id, type, isRead, createdAt, dedupeKey, relatedTransactionId',
 });
 
+export const QUARANTINED_USER_ID = '__quarantined__';
+
+export async function migrateV2ToV3(tx) {
+  const tables = ['transactions', 'accounts', 'tools', 'syncQueue'];
+  for (const tableName of tables) {
+    await tx.table(tableName).toCollection().modify((record) => {
+      if (typeof record.userId !== 'string' || !record.userId.trim()) {
+        record.userId = QUARANTINED_USER_ID;
+      }
+      if (tableName === 'transactions' || tableName === 'accounts') {
+        if (record.baseRevision === undefined) {
+          record.baseRevision = typeof record.revision === 'number' ? record.revision : null;
+        }
+      }
+    });
+  }
+}
+
+db.version(3)
+  .stores({
+    transactions:  'localId, userId, type, date, account, synced, isDeleted, baseRevision',
+    accounts:      'localId, userId, name, type, synced, isDeleted, baseRevision',
+    tools:         'localId, userId, toolType, synced, isDeleted',
+    syncQueue:     '++id, userId, entity, operation, localId, retries, createdAt',
+    notifications: 'id, userId, type, isRead, createdAt, dedupeKey, relatedTransactionId',
+    syncConflicts: '++id, userId, entity, localId, code, createdAt',
+  })
+  .upgrade(migrateV2ToV3);
+
 export default db;

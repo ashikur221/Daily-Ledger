@@ -89,7 +89,14 @@ async function applyAtomicTransaction({
         if (existing.isDeleted && operation !== 'delete') {
           throw new ConflictError('Cannot modify a deleted transaction tombstone', 'TOMBSTONE_FINAL', existing);
         }
-        if (expectedRevision !== undefined && existing.revision !== Number(expectedRevision)) {
+        if (Number(protocolVersion) >= 2 && (expectedRevision === undefined || expectedRevision === null)) {
+          throw new ConflictError(
+            'expectedRevision is required for protocol v2 updates',
+            'REVISION_CONFLICT',
+            existing
+          );
+        }
+        if (expectedRevision !== undefined && expectedRevision !== null && existing.revision !== Number(expectedRevision)) {
           throw new ConflictError(
             `Revision conflict: expected ${expectedRevision}, server has ${existing.revision}`,
             'REVISION_CONFLICT',
@@ -263,7 +270,7 @@ async function applyAtomicTransaction({
         }
       }
 
-      result = { transaction: updatedTx, revision: nextRevision };
+      result = { transaction: updatedTx, revision: nextRevision, deduplicated: false };
     });
   } catch (err) {
     // Concurrent duplicate request hit E11000 and aborted cleanly: return canonical existing record

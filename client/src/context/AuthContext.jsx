@@ -1,12 +1,12 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import api, { setAccessToken, setOnTokenRefreshed, requestTokenRefresh } from '../services/api';
-import { syncTwoWay, initNetworkSync, getPendingCount, clearLocalUserData, flushSyncQueue } from '../services/syncService';
+import { syncTwoWay, initNetworkSync, getPendingCount, clearLocalUserData, flushSyncQueue, setActiveUserId } from '../services/syncService';
 import { saveOfflineVerifier, removeOfflineVerifier, verifyOfflinePassword } from '../utils/offlineAuth';
 import { useToast } from './ToastContext';
 import { markStartup } from '../utils/startupPerf';
 
 const ACTIVE_USER_KEY = 'daily_ledger_active_user_id';
-const getUserKey = (u) => String(u?._id || u?.id || u?.email || '').toLowerCase();
+const getUserKey = (u) => String(u?._id || u?.id || '');
 
 const AuthContext = createContext(null);
 
@@ -76,6 +76,7 @@ export const AuthProvider = ({ children }) => {
         localStorage.setItem(ACTIVE_USER_KEY, newKey);
         needsFullPull = true;
       }
+      if (newKey) setActiveUserId(newKey);
 
       // Run two-way sync on session restore (delta unless account switched)
       syncTwoWay(needsFullPull)
@@ -176,6 +177,7 @@ export const AuthProvider = ({ children }) => {
       localStorage.setItem(ACTIVE_USER_KEY, newKey);
       needsFullPull = true;
     }
+    if (newKey) setActiveUserId(newKey);
 
     if (rememberMe) {
       localStorage.setItem('daily_ledger_remember_me', 'true');
