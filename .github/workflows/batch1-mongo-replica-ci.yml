@@ -1,0 +1,47 @@
+name: Batch 1 MongoDB Replica Set CI Verification
+
+on:
+  push:
+    branches:
+      - feat/p0-backend-balance-integrity-batch-1
+  workflow_dispatch:
+
+jobs:
+  mongo-replica-verification:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Start isolated MongoDB 8.0 Replica Set (rs0)
+        run: |
+          docker run -d --name mongo-rs0 -p 27017:27017 mongo:8.0 --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do
+            if docker exec mongo-rs0 mongosh --quiet --eval "db.adminCommand('ping')" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec mongo-rs0 mongosh --quiet --eval "rs.initiate({_id:'rs0', members:[{_id:0, host:'127.0.0.1:27017'}]})"
+          for i in $(seq 1 30); do
+            if docker exec mongo-rs0 mongosh --quiet --eval "rs.isMaster().ismaster" | grep -q "true"; then
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Install server dependencies
+        working-directory: server
+        run: npm ci
+
+      - name: Run real MongoDB Replica Set integration tests & unit suites
+        working-directory: server
+        env:
+          MONGO_REPLICA_TEST_URI: mongodb://127.0.0.1:27017/daily_ledger_ci_test?replicaSet=rs0
+        run: |
+          node --test tests/balanceIntegrityMongoReplica.test.js tests/balanceIntegrityBatch1.test.js tests/authBatch4.test.js tests/authBatch3.test.js tests/authBatch2.test.js tests/tokenHash.test.js tests/userSerialization.test.js tests/proxyCors.test.js
