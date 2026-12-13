@@ -1,5 +1,6 @@
 const Transaction = require('../models/Transaction');
 const Account = require('../models/Account');
+const { applyAtomicTransaction, ConflictError } = require('../services/balanceLedgerService');
 
 // GET /api/transactions
 // Query: ?page=1&limit=50&type=expense&account=bKash&startDate=&endDate=&search=
@@ -38,21 +39,28 @@ const getTransactions = async (req, res) => {
 // POST /api/transactions
 const createTransaction = async (req, res) => {
   try {
-    const { localId, type, amount, category, account, toAccount, date, note, receiptImage, clientUpdatedAt } = req.body;
+    const { localId, type, amount, date } = req.body;
 
     if (!localId || !type || amount === undefined || !date) {
       return res.status(400).json({ message: 'localId, type, amount, and date are required' });
     }
 
-    // Upsert by userId + localId (idempotent — safe to call multiple times on retry)
-    const transaction = await Transaction.findOneAndUpdate(
-      { userId: req.user._id, localId },
-      { $set: { type, amount, category, account, toAccount, date, note, receiptImage, clientUpdatedAt, isDeleted: false } },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+    const { transaction } = await applyAtomicTransaction({
+      userId: req.user._id,
+      txData: req.body,
+      operation: 'create',
+    });
 
     res.status(201).json({ transaction });
   } catch (err) {
+    if (err instanceof ConflictError || err?.status === 409) {
+      return res.status(409).json({
+        code: err.code,
+        message: err.message,
+        serverRecord: err.serverRecord,
+        serverRevision: err.serverRevision,
+      });
+    }
     console.error('Create transaction error:', err);
     res.status(500).json({ message: 'Error creating transaction' });
   }
@@ -71,41 +79,23 @@ const updateTransaction = async (req, res) => {
     const existing = await Transaction.findOne({ userId: req.user._id, localId });
     if (!existing) return res.status(404).json({ message: 'Transaction not found' });
 
-    if (existing.isDeleted) {
-      return res.status(409).json({
-        code: 'TOMBSTONE_FINAL',
-        message: 'Cannot modify a deleted transaction tombstone',
-        serverRecord: existing,
-        serverRevision: existing.revision,
-      });
-    }
+    const { transaction } = await applyAtomicTransaction({
+      userId: req.user._id,
+      txData: { ...updates, localId },
+      operation: 'update',
+      expectedRevision,
+    });
 
-    if (expectedRevision !== undefined && existing.revision !== Number(expectedRevision)) {
-      return res.status(409).json({
-        code: 'REVISION_CONFLICT',
-        message: 'Transaction revision conflict',
-        serverRecord: existing,
-        serverRevision: existing.revision,
-      });
-    }
-
-    const transaction = await Transaction.findOneAndUpdate(
-      { userId: req.user._id, localId, revision: existing.revision },
-      { $set: { ...updates, clientUpdatedAt: new Date() }, $inc: { revision: 1 } },
-      { new: true }
-    );
-
-    if (!transaction) {
-      const latest = await Transaction.findOne({ userId: req.user._id, localId });
-      return res.status(409).json({
-        code: 'REVISION_CONFLICT',
-        message: 'Transaction revision conflict',
-        serverRecord: latest,
-        serverRevision: latest?.revision ?? null,
-      });
-    }
     res.json({ transaction });
   } catch (err) {
+    if (err instanceof ConflictError || err?.status === 409) {
+      return res.status(409).json({
+        code: err.code,
+        message: err.message,
+        serverRecord: err.serverRecord,
+        serverRevision: err.serverRevision,
+      });
+    }
     res.status(500).json({ message: 'Error updating transaction' });
   }
 };
@@ -119,30 +109,29 @@ const deleteTransaction = async (req, res) => {
     const existing = await Transaction.findOne({ userId: req.user._id, localId });
     if (!existing) return res.status(404).json({ message: 'Transaction not found' });
 
-    if (expectedRevision !== undefined && existing.revision !== Number(expectedRevision)) {
-      return res.status(409).json({
-        code: 'REVISION_CONFLICT',
-        message: 'Transaction revision conflict',
-        serverRecord: existing,
-        serverRevision: existing.revision,
-      });
-    }
+    const { transaction } = await applyAtomicTransaction({
+      userId: req.user._id,
+      txData: { localId },
+      operation: 'delete',
+      expectedRevision,
+    });
 
-    const transaction = await Transaction.findOneAndUpdate(
-      { userId: req.user._id, localId, revision: existing.revision },
-      { $set: { isDeleted: true }, $inc: { revision: 1 } },
-      { new: true }
-    );
-
-    if (!transaction) return res.status(409).json({ code: 'REVISION_CONFLICT', message: 'Transaction revision conflict' });
     res.json({ message: 'Transaction deleted', transaction });
   } catch (err) {
+    if (err instanceof ConflictError || err?.status === 409) {
+      return res.status(409).json({
+        code: err.code,
+        message: err.message,
+        serverRecord: err.serverRecord,
+        serverRevision: err.serverRevision,
+      });
+    }
     res.status(500).json({ message: 'Error deleting transaction' });
   }
 };
 
 // POST /api/transactions/sync
-// Accepts an array of local records; upserts each one — used for offline sync flush
+// Accepts an array of local records; atomically upserts each one — used for offline sync flush
 const syncTransactions = async (req, res) => {
   try {
     const { records } = req.body; // array of transaction objects
@@ -150,19 +139,37 @@ const syncTransactions = async (req, res) => {
       return res.status(400).json({ message: 'records array is required' });
     }
 
-    const results = await Promise.allSettled(
-      records.map(async (r) => {
-        const { localId, type, amount, category, account, toAccount, date, note, receiptImage, clientUpdatedAt, isDeleted } = r;
-        return Transaction.findOneAndUpdate(
-          { userId: req.user._id, localId },
-          { $set: { type, amount, category, account, toAccount, date, note, receiptImage, clientUpdatedAt, isDeleted: isDeleted || false } },
-          { upsert: true, new: true, setDefaultsOnInsert: true }
-        );
-      })
-    );
+    const synced = [];
+    const conflicts = [];
+    let failed = 0;
 
-    const synced = results.filter((r) => r.status === 'fulfilled').map((r) => r.value.localId);
-    const failed = results.filter((r) => r.status === 'rejected').length;
+    for (const r of records) {
+      try {
+        const { transaction } = await applyAtomicTransaction({
+          userId: req.user._id,
+          txData: r,
+          operation: r.isDeleted ? 'delete' : 'upsert',
+          expectedRevision: r.expectedRevision,
+        });
+        if (transaction) synced.push(transaction.localId);
+      } catch (err) {
+        failed += 1;
+        if (err instanceof ConflictError || err?.status === 409) {
+          conflicts.push({
+            localId: r.localId,
+            code: err.code,
+            serverRevision: err.serverRevision,
+            serverRecord: err.serverRecord,
+          });
+        }
+      }
+    }
+
+    res.json({ synced, failed, conflicts });
+  } catch (err) {
+    res.status(500).json({ message: 'Sync error' });
+  }
+};
 
     res.json({ synced, failed, total: records.length });
   } catch (err) {

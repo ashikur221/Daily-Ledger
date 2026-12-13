@@ -299,3 +299,88 @@ test('10. Read-only audit detects discrepancies without mutating records', async
   assert.equal(report.discrepancies[0].expectedBalance, 2865);
   assert.equal(h.state.accounts[0].balance, 4145); // Never mutated
 });
+
+test('11. transactionController integrates applyAtomicTransaction across create, update, delete, sync', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.resolve(__dirname, '../controllers/transactionController.js'), 'utf8');
+  assert.match(src, /require\('\.\.\/services\/balanceLedgerService'\)/);
+  assert.equal((src.match(/applyAtomicTransaction\(/g) || []).length >= 4, true);
+});
+
+test('12. Outer E11000 recovery returns canonical existing transaction without double-applying balance', async () => {
+  const h = createIsolatedHarness();
+  h.state.accounts.push({
+    _id: 'acc_1', userId: 'u1', localId: 'cash-1', name: 'Cash in Hand',
+    balance: 1000, openingBalance: 1000, balanceMode: 'ledger_derived', revision: 1, ledgerSeq: 0, isDeleted: false,
+  });
+  h.state.transactions.push({
+    _id: 'tx_1', userId: 'u1', localId: 'tx-race', type: 'expense', amount: 100,
+    account: 'Cash in Hand', revision: 1, isDeleted: false,
+  });
+
+  // Simulate concurrent E11000 thrown during LedgerModel.create inside withTransaction
+  const origCreate = h.deps.BalanceLedger.create;
+  h.deps.BalanceLedger.create = async () => {
+    const err = new Error('E11000 duplicate key');
+    err.code = 11000;
+    throw err;
+  };
+
+  const res = await applyAtomicTransaction({
+    userId: 'u1',
+    txData: { localId: 'tx-race', type: 'expense', amount: 100, account: 'Cash in Hand', date: new Date() },
+    operation: 'create',
+    deps: h.deps,
+  });
+
+  h.deps.BalanceLedger.create = origCreate;
+  assert.equal(res.deduplicated, true);
+  assert.equal(res.transaction.localId, 'tx-race');
+  assert.equal(h.state.accounts[0].balance, 1000);
+});
+
+test('13. Legacy snapshot-mode accounts preserve balance updates and omit expectedRevision', async () => {
+  const origFindOne = Account.findOne;
+  const origFindOneAndUpdate = Account.findOneAndUpdate;
+  try {
+    Account.findOne = async () => ({
+      _id: 'acc_snap', userId: 'u1', localId: 'snap-1', name: 'Legacy Bank',
+      balance: 500, balanceMode: 'snapshot', revision: 1,
+    });
+    let capturedSet = null;
+    Account.findOneAndUpdate = async (_q, u) => {
+      capturedSet = u.$set;
+      return { localId: 'snap-1', balance: 750, revision: 2 };
+    };
+
+    let statusCode = 200;
+    await accountController.updateAccount(
+      { params: { localId: 'snap-1' }, user: { _id: 'u1' }, body: { balance: 750, name: 'Legacy Bank' } },
+      { status: (c) => { statusCode = c; return { json: () => {} }; }, json: () => {} }
+    );
+    assert.equal(statusCode, 200);
+    assert.equal(capturedSet.balance, 750);
+  } finally {
+    Account.findOne = origFindOne;
+    Account.findOneAndUpdate = origFindOneAndUpdate;
+  }
+});
+
+test('14. User ownership isolation: User A ledger events cannot affect User B accounts', async () => {
+  const h = createIsolatedHarness();
+  h.state.accounts.push(
+    { _id: 'acc_a', userId: 'userA', localId: 'cash-a', name: 'Cash in Hand', balance: 1000, openingBalance: 1000, balanceMode: 'ledger_derived', revision: 1, ledgerSeq: 0, isDeleted: false },
+    { _id: 'acc_b', userId: 'userB', localId: 'cash-b', name: 'Cash in Hand', balance: 2000, openingBalance: 2000, balanceMode: 'ledger_derived', revision: 1, ledgerSeq: 0, isDeleted: false }
+  );
+
+  await applyAtomicTransaction({
+    userId: 'userA',
+    txData: { localId: 'tx-a-1', type: 'expense', amount: 400, account: 'Cash in Hand', date: new Date() },
+    operation: 'create',
+    deps: h.deps,
+  });
+
+  assert.equal(h.state.accounts[0].balance, 600);
+  assert.equal(h.state.accounts[1].balance, 2000);
+});

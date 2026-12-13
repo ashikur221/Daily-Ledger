@@ -117,7 +117,8 @@ async function applyAtomicTransaction({
           if (acc && acc.balanceMode === 'ledger_derived') {
             const nextSeq = (acc.ledgerSeq || 0) + 1;
             const revKey = `${existing.localId}:rev:${nextRevision}:reversal:${ev.eventId}`;
-            try {
+            const alreadyReversed = await LedgerModel.findOne({ userId, idempotencyKey: revKey }).session(session);
+            if (!alreadyReversed) {
               await LedgerModel.create(
                 [
                   {
@@ -141,8 +142,6 @@ async function applyAtomicTransaction({
                 { $inc: { balance: -ev.delta, ledgerSeq: 1, revision: 1 } },
                 { session }
               );
-            } catch (err) {
-              if (err?.code !== 11000) throw err;
             }
           }
         }
@@ -178,7 +177,8 @@ async function applyAtomicTransaction({
           if (acc && acc.balanceMode === 'ledger_derived') {
             const nextSeq = (acc.ledgerSeq || 0) + 1;
             const idempotencyKey = `${updatedTx.localId}:rev:${nextRevision}:${eff.eventType}`;
-            try {
+            const alreadyApplied = await LedgerModel.findOne({ userId, idempotencyKey }).session(session);
+            if (!alreadyApplied) {
               await LedgerModel.create(
                 [
                   {
@@ -201,8 +201,6 @@ async function applyAtomicTransaction({
                 { $inc: { balance: eff.delta, ledgerSeq: 1, revision: 1 } },
                 { session }
               );
-            } catch (err) {
-              if (err?.code !== 11000) throw err;
             }
           }
         }
@@ -210,6 +208,15 @@ async function applyAtomicTransaction({
 
       result = { transaction: updatedTx, revision: nextRevision };
     });
+  } catch (err) {
+    // Concurrent duplicate request hit E11000 and aborted cleanly: return canonical existing record
+    if (err?.code === 11000) {
+      const canonical = await TxModel.findOne({ userId, localId: txData.localId });
+      if (canonical) {
+        return { transaction: canonical, revision: canonical.revision, deduplicated: true };
+      }
+    }
+    throw err;
   } finally {
     await session.endSession();
   }
