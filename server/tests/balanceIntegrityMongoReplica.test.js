@@ -11,7 +11,8 @@ const accountController = require('../controllers/accountController');
 // Safety: never use production MONGODB_URI
 delete process.env.MONGODB_URI;
 
-const TEST_URI = process.env.MONGO_REPLICA_TEST_URI || 'mongodb://127.0.0.1:27017/daily_ledger_ci_test?replicaSet=rs0';
+const rawUri = process.env.MONGO_REPLICA_TEST_URI || 'mongodb://127.0.0.1:27017/daily_ledger_ci_test?replicaSet=rs0';
+const TEST_URI = rawUri.replace(/\/[^/?]+(\?|$)/, '/daily_ledger_batch1_replica_test$1');
 
 test.describe('Batch 1 — Real MongoDB Replica Set Integration Tests', () => {
   let userA;

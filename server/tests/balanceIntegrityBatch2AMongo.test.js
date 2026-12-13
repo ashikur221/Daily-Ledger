@@ -168,4 +168,67 @@ test.describe('Batch 2A — Real MongoDB 8.0 Replica Set Integration Tests', () 
       else process.env.LEDGER_WRITE_MODE = prev;
     }
   });
+
+  test('10. Revoked device acknowledgement returns 403 DEVICE_REVOKED', async () => {
+    await DeviceSyncState.updateOne({ userId: userA, deviceId: 'dev-a1' }, { $set: { status: 'revoked' } });
+    await assert.rejects(
+      () => recordDeviceAck({ userId: userA, deviceId: 'dev-a1', protocolVersion: 2, ackSeq: 99, pendingCount: 0 }),
+      (e) => e instanceof DeviceAckError && e.status === 403 && e.code === 'DEVICE_REVOKED'
+    );
+  });
+
+  test('11. Browser storage reset creates new deviceId without resolving old device pending refs; unknown device ineligible', async () => {
+    // Unknown device has no persisted DeviceSyncState
+    const unknown = await DeviceSyncState.findOne({ userId: userA, deviceId: 'unknown-dev' });
+    assert.equal(unknown, null);
+
+    // Old device registers with an unresolved pending ref
+    await recordDeviceAck({
+      userId: userA,
+      deviceId: 'dev-old',
+      protocolVersion: 2,
+      ackSeq: 1,
+      pendingCount: 1,
+      pendingTxRefs: [{ localId: 'tx-old-pending', entity: 'transactions' }],
+    });
+
+    // Browser storage reset -> new deviceId reports pendingCount: 0
+    const newDevRes = await recordDeviceAck({
+      userId: userA,
+      deviceId: 'dev-new-after-reset',
+      protocolVersion: 2,
+      ackSeq: 1,
+      pendingCount: 0,
+      pendingTxRefs: [],
+    });
+    assert.equal(newDevRes.device.cutoverEligible, true);
+
+    // Old device's pending ref must remain unresolved in DB
+    const oldDev = await DeviceSyncState.findOne({ userId: userA, deviceId: 'dev-old' });
+    const oldRef = oldDev.reportedPendingRefs.find((r) => r.localId === 'tx-old-pending');
+    assert.equal(oldRef.state, 'reported');
+  });
+
+  test('12. Duplicate receipt creation does not duplicate transaction or ledger effects', async () => {
+    const beforeBal = (await Account.findOne({ userId: userA, localId: 'cash-2a' })).balance;
+    const r1 = await applyAtomicTransaction({
+      userId: userA,
+      txData: { localId: 'tx-dup-rec', type: 'expense', amount: 100, account: 'Cash in Hand', date: new Date() },
+      operation: 'create',
+      protocolVersion: 2,
+      deviceId: 'dev-new-after-reset',
+    });
+    assert.equal(r1.transaction.revision, 1);
+
+    // Duplicate UploadReceipt insert for same (userId, localId, txRevision) hits E11000
+    await assert.rejects(
+      () => UploadReceipt.create({ userId: userA, localId: 'tx-dup-rec', deviceId: 'dev-new-after-reset', txRevision: 1 }),
+      { code: 11000 }
+    );
+
+    const ledgerCount = await BalanceLedger.countDocuments({ userId: userA, txLocalId: 'tx-dup-rec' });
+    assert.equal(ledgerCount, 1);
+    const afterBal = (await Account.findOne({ userId: userA, localId: 'cash-2a' })).balance;
+    assert.equal(afterBal, beforeBal - 100);
+  });
 });
