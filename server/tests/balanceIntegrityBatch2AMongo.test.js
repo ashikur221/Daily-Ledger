@@ -12,7 +12,11 @@ const { enforceLedgerWriteMode, parseProtocolVersion } = require('../middleware/
 const accountController = require('../controllers/accountController');
 
 delete process.env.MONGODB_URI;
-const TEST_URI = process.env.MONGO_REPLICA_TEST_URI || 'mongodb://127.0.0.1:27017/daily_ledger_batch2a_test?replicaSet=rs0';
+// Each integration suite MUST use its own database name: node --test runs test
+// files in parallel, so a shared DB lets one suite's dropDatabase() race another
+// suite's syncIndexes() ("database is in the process of being dropped").
+const rawUri = process.env.MONGO_REPLICA_TEST_URI || 'mongodb://127.0.0.1:27017/daily_ledger_batch2a_test?replicaSet=rs0';
+const TEST_URI = rawUri.replace(/\/[^/?]+(\?|$)/, '/daily_ledger_batch2a_test$1');
 
 test.describe('Batch 2A — Real MongoDB 8.0 Replica Set Integration Tests', () => {
   let userA;
