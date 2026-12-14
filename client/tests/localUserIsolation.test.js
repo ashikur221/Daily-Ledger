@@ -15,6 +15,7 @@ import {
   preserveOwnership,
   migrateRecordOwnership,
 } from '../src/db/userScope.js';
+import { saveOfflineVerifier, verifyOfflinePassword } from '../src/utils/offlineAuth.js';
 
 /**
  * Behavioral tests for Batch 2B-1A local user isolation (C1/C2/C5/C6).
@@ -103,22 +104,57 @@ test('cold offline startup re-establishes the persisted identity before scoped r
   assert.equal(resolvePersistedUserId(both), 'user-a');
 });
 
-// 5. Offline login and restoration.
-test('offline login / restoration resolves identity from the offline verifier', () => {
+// 5. Signed-out cold startup must fail closed (the offline verifier is a
+//    credential, not proof of an authenticated session).
+test('a signed-out cold startup does not bind identity from the offline verifier', () => {
   const verifierOnly = makeStorage({
     [OFFLINE_VERIFIER_STORAGE_KEY]: JSON.stringify({ user: { _id: 'user-v' } }),
   });
-  assert.equal(resolvePersistedUserId(verifierOnly), 'user-v');
+  assert.equal(resolvePersistedUserId(verifierOnly), null);
 
-  // A remembered session without a usable user id must fall through to the verifier.
+  // A remembered session without a usable user id must not fall through to it either.
   const blankAuth = makeStorage({
     [AUTH_STORAGE_KEY]: JSON.stringify({ refreshToken: 'r' }),
     [OFFLINE_VERIFIER_STORAGE_KEY]: JSON.stringify({ user: { _id: 'user-v' } }),
   });
-  assert.equal(resolvePersistedUserId(blankAuth), 'user-v');
+  assert.equal(resolvePersistedUserId(blankAuth), null);
+  assert.equal(isUsableUserId(resolvePersistedUserId(blankAuth)), false);
 });
 
-// 6. Account switching and data isolation.
+// 6. A successful offline login restores and binds the verified identity.
+test('a successful offline login restores and binds the verified identity', async () => {
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSessionStorage = globalThis.sessionStorage;
+  globalThis.localStorage = makeStorage();
+  globalThis.sessionStorage = makeStorage();
+  try {
+    await saveOfflineVerifier('user@example.com', 'correct horse battery', {
+      _id: 'user-a',
+      email: 'user@example.com',
+    });
+
+    // A wrong password must not authenticate (existing offline-auth behaviour preserved).
+    await assert.rejects(() => verifyOfflinePassword('user@example.com', 'wrong password'));
+
+    const { user } = await verifyOfflinePassword('user@example.com', 'correct horse battery');
+    const key = normalizeUserId(user._id);
+    assert.equal(key, 'user-a');
+
+    // The verified identity is immediately usable for scoped writes/reads.
+    assert.equal(isUsableUserId(key), true);
+    const record = stampOwnership({ localId: 'tx-offline', amount: 5 }, key);
+    assert.equal(isRecordVisibleToUser(record, 'user-a'), true);
+
+    // Persisted state written by a successful offline login resolves on the next start.
+    globalThis.localStorage.setItem(ACTIVE_USER_STORAGE_KEY, 'user-a');
+    assert.equal(resolvePersistedUserId(globalThis.localStorage), 'user-a');
+  } finally {
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.sessionStorage = prevSessionStorage;
+  }
+});
+
+// 7. Account switching and data isolation.
 test('switching accounts re-scopes reads so neither user sees the other rows', () => {
   const table = [
     stampOwnership({ localId: 'a-1' }, 'user-a'),
@@ -136,7 +172,7 @@ test('switching accounts re-scopes reads so neither user sees the other rows', (
   assert.deepEqual(scopeRecords(table, active), []);
 });
 
-// 7. Per-user notification reads and clearing.
+// 8. Per-user notification reads and clearing.
 test("notifications are read and cleared only for the active user", () => {
   const store = [
     stampOwnership({ id: 'n-a', title: 'A alert', isRead: 0 }, 'user-a'),
@@ -155,7 +191,7 @@ test("notifications are read and cleared only for the active user", () => {
   assert.deepEqual(remainingAfterClearForB.map((n) => n.id), ['n-a']);
 });
 
-// 8. Legacy notification preservation.
+// 9. Legacy notification preservation.
 test('legacy records without an owner are quarantined and preserved, never reassigned', () => {
   const legacy = migrateRecordOwnership({ id: 'n-legacy', title: 'old alert', isDeleted: 0 });
   assert.equal(legacy.userId, QUARANTINED_USER_ID);
@@ -173,7 +209,7 @@ test('legacy records without an owner are quarantined and preserved, never reass
   assert.equal(isRecordVisibleToUser(owned, 'user-b'), true);
 });
 
-// 9. Missing identity fails closed.
+// 10. Missing identity fails closed.
 test('missing or invalid identity fails closed for every operation', () => {
   const owned = { localId: 'tx-1', userId: 'user-a', amount: 5 };
 
