@@ -43,6 +43,11 @@ const pullDeltas = async (req, res) => {
         receiptImage: t.receiptImage,
         isDeleted: t.isDeleted ? 1 : 0,
         synced: true,
+        // C3: the authoritative server revision MUST be returned so the client can
+        // store it as `baseRevision` and echo it back as `expectedRevision` on the
+        // next push. Omitting it forced the client to guess (default 1) and produced
+        // spurious 409 REVISION_CONFLICT errors for any record at revision > 1.
+        revision: t.revision ?? 1,
         clientUpdatedAt: t.clientUpdatedAt || t.updatedAt,
       })),
       accounts: accounts.map((a) => ({
@@ -59,6 +64,8 @@ const pullDeltas = async (req, res) => {
         documentType: a.documentType || '',
         isDeleted: a.isDeleted ? 1 : 0,
         synced: true,
+        // C3: account revisions are preserved for the same reason as transactions.
+        revision: a.revision ?? 1,
         clientUpdatedAt: a.clientUpdatedAt || a.updatedAt,
       })),
       tools: tools.map((tool) => ({

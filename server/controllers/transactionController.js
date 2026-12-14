@@ -87,6 +87,10 @@ const updateTransaction = async (req, res) => {
       txData: { ...updates, localId },
       operation: 'update',
       expectedRevision,
+      // C7: forward the negotiated protocol version so legacy (v1) clients that
+      // omit expectedRevision keep working, while v2 clients still get full
+      // optimistic-concurrency enforcement (expectedRevision required).
+      protocolVersion: parseProtocolVersion(req),
     });
 
     res.json({ transaction });
@@ -117,6 +121,9 @@ const deleteTransaction = async (req, res) => {
       txData: { localId },
       operation: 'delete',
       expectedRevision,
+      // C7: same backward-compatibility contract as updateTransaction — legacy
+      // v1 deletes without expectedRevision must not be rejected.
+      protocolVersion: parseProtocolVersion(req),
     });
 
     res.json({ message: 'Transaction deleted', transaction });

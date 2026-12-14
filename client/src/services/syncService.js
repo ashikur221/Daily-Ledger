@@ -98,6 +98,41 @@ export const flushSyncQueue = async () => {
         })
       );
 
+      // C4: persist and resolve server-reported conflicts. Without this the
+      // rejected records stayed in the syncQueue and were retried forever. The
+      // server is authoritative, so the local copy is converged to the server
+      // record (server-wins) while the rejected local version is retained in
+      // syncConflicts for later review — nothing is silently discarded.
+      const conflicts = Array.isArray(data.conflicts) ? data.conflicts : [];
+      await Promise.all(
+        conflicts.map(async (conflict) => {
+          const localRecord = await db[entity].get(conflict.localId);
+          await db.syncConflicts.add({
+            userId: myUserId,
+            entity,
+            localId: conflict.localId,
+            code: conflict.code || 'REVISION_CONFLICT',
+            serverRevision: conflict.serverRevision ?? null,
+            serverRecord: conflict.serverRecord || null,
+            localRecord: localRecord || null,
+            resolution: conflict.serverRecord ? 'server_wins' : 'pending',
+            createdAt: new Date(),
+          });
+
+          if (conflict.serverRecord) {
+            await db[entity].put({
+              ...conflict.serverRecord,
+              userId: myUserId,
+              synced: true,
+              baseRevision: conflict.serverRecord.revision ?? conflict.serverRevision ?? 1,
+            });
+          }
+          await db.syncQueue
+            .where({ userId: myUserId, entity, localId: conflict.localId })
+            .delete();
+        })
+      );
+
       totalSynced += (data.synced || []).length;
       totalFailed += data.failed || 0;
     } catch (err) {
@@ -156,7 +191,11 @@ export const pullDeltaChanges = async (forceFull = false) => {
       for (const t of data.transactions) {
         const inQueue = await db.syncQueue.where({ userId: myUserId, entity: 'transactions', localId: t.localId }).first();
         if (!inQueue) {
-          await db.transactions.put({ ...t, userId: myUserId, baseRevision: t.revision ?? 1 });
+          // C3: baseRevision MUST track the authoritative server revision. Fall back
+          // to any previously stored value instead of blindly resetting to 1, which
+          // used to push a stale expectedRevision and cause spurious 409s.
+          const existingTx = await db.transactions.get(t.localId);
+          await db.transactions.put({ ...t, userId: myUserId, baseRevision: t.revision ?? existingTx?.baseRevision ?? 1 });
           pulledCount++;
         }
       }
@@ -167,7 +206,9 @@ export const pullDeltaChanges = async (forceFull = false) => {
       for (const a of data.accounts) {
         const inQueue = await db.syncQueue.where({ userId: myUserId, entity: 'accounts', localId: a.localId }).first();
         if (!inQueue) {
-          await db.accounts.put({ ...a, userId: myUserId, baseRevision: a.revision ?? 1 });
+          // C3: same revision-preservation rule as transactions above.
+          const existingAcc = await db.accounts.get(a.localId);
+          await db.accounts.put({ ...a, userId: myUserId, baseRevision: a.revision ?? existingAcc?.baseRevision ?? 1 });
           pulledCount++;
         }
       }
