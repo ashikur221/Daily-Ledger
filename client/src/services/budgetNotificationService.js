@@ -1,5 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
+import { getActiveUserId } from '../services/syncService';
 
 const NOTIF_SETTINGS_KEY = 'daily_ledger_smart_notifs';
 
@@ -68,7 +69,7 @@ function pickTxSnapshot(tx) {
  * enriched with notification type and related transaction metadata.
  */
 export async function buildPersonalizedNotifications() {
-  const txs = await db.transactions.where('isDeleted').equals(0).toArray();
+  const txs = await getScopedRecords('transactions', getActiveUserId());
   const expenses = txs.filter((t) => t.type === 'expense' && t.category !== 'Banking');
   const incomes = txs.filter((t) => t.type === 'income' && t.category !== 'Banking');
 

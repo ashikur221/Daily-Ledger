@@ -4,11 +4,11 @@ import { v4 as uuidv4 } from 'uuid';
 import { Plus, Wallet, Pencil, Receipt, ChevronRight } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
 import NotificationBell from '../components/NotificationBell';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
-import { queueSync } from '../services/syncService';
+import { queueSync, getActiveUserId } from '../services/syncService';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import api from '../services/api';
 import { markStartup } from '../utils/startupPerf';
@@ -66,7 +66,7 @@ export default function DashboardPage() {
     try {
       // 1. Load active transactions and accounts
       const [allTx, allAccounts] = await Promise.all([
-        db.transactions.where('isDeleted').equals(0).toArray(),
+        getScopedRecords('transactions', getActiveUserId()),
         getAllAccounts(),
       ]);
       markStartup('dl:db_ready', { txCount: allTx.length, accountCount: allAccounts.length });

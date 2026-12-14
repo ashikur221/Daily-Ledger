@@ -23,6 +23,15 @@ db.version(2).stores({
 
 export const QUARANTINED_USER_ID = '__quarantined__';
 
+export async function getScopedRecords(tableName, userId) {
+  if (!userId || userId === QUARANTINED_USER_ID) return [];
+  return db[tableName]
+    .where('userId')
+    .equals(String(userId))
+    .filter((r) => !r.isDeleted)
+    .toArray();
+}
+
 export async function migrateV2ToV3(tx) {
   const tables = ['transactions', 'accounts', 'tools', 'syncQueue'];
   for (const tableName of tables) {

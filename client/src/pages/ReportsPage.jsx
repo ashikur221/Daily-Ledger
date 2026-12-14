@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Pencil, Target } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
+import { getActiveUserId } from '../services/syncService';
 import { queueSync } from '../services/syncService';
 import { useToast } from '../context/ToastContext';
 
@@ -79,7 +80,7 @@ export default function ReportsPage() {
   }, []);
 
   const loadData = async () => {
-    const txs = await db.transactions.where('isDeleted').equals(0).toArray();
+    const txs = await getScopedRecords('transactions', getActiveUserId());
     setExpenses(txs.filter((t) => t.type === 'expense' && t.category !== 'Banking'));
     setDeposits(txs.filter((t) => t.type === 'income' && t.category !== 'Banking'));
   };

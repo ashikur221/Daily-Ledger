@@ -1,13 +1,13 @@
 import { v4 as uuidv4 } from 'uuid';
-import db from '../db/localDb';
-import { queueSync } from './syncService';
+import db, { getScopedRecords } from '../db/localDb';
+import { queueSync, getActiveUserId } from './syncService';
 
 /**
- * Fetch all active accounts from local Dexie database
+ * Fetch all active accounts from local Dexie database for the active user
  */
 export async function getAllAccounts() {
   try {
-    return await db.accounts.where('isDeleted').equals(0).toArray();
+    return await getScopedRecords('accounts', getActiveUserId());
   } catch (err) {
     console.error('Error getting accounts:', err);
     return [];
@@ -29,7 +29,8 @@ export async function adjustAccountBalance(accountName, delta, defaultType = 'ba
   if (isNaN(numDelta) || numDelta === 0) return null;
 
   try {
-    const all = await db.accounts.where('isDeleted').equals(0).toArray();
+    const myUserId = getActiveUserId();
+    const all = await getScopedRecords('accounts', myUserId);
     const existing = all.find((a) => a.name.toLowerCase() === name.toLowerCase());
 
     let updatedAccount;
@@ -60,6 +61,7 @@ export async function adjustAccountBalance(accountName, delta, defaultType = 'ba
 
       updatedAccount = {
         localId: uuidv4(),
+        userId: myUserId,
         name,
         type: detectedType,
         balance: numDelta,

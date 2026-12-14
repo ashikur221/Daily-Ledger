@@ -121,16 +121,19 @@ export const flushSyncQueue = async () => {
  * @param {boolean} forceFull - When true, ignores LAST_SYNC_KEY and fetches full records from cloud
  */
 export const pullDeltaChanges = async (forceFull = false) => {
+  const myUserId = getActiveUserId();
+  const myEpoch = getSyncEpoch();
+  if (!myUserId) return { pulled: 0 };
+
   try {
     let since = forceFull ? '' : (localStorage.getItem(LAST_SYNC_KEY) || '');
 
-    // Auto-detect empty local database: if user cleared local cache or tables have 0 items,
-    // don't use 'since', do a full pull so we don't leave local DB empty!
+    // Auto-detect empty local database for this user
     if (!forceFull && since) {
       try {
         const [txCount, toolCount] = await Promise.all([
-          db.transactions.count(),
-          db.tools.count(),
+          db.transactions.where('userId').equals(myUserId).count(),
+          db.tools.where('userId').equals(myUserId).count(),
         ]);
         if (txCount === 0 && toolCount === 0) {
           since = '';
@@ -142,16 +145,18 @@ export const pullDeltaChanges = async (forceFull = false) => {
 
     const { data } = await api.get(endpoint);
     if (!data) return { pulled: 0 };
+    if (myEpoch !== getSyncEpoch() || myUserId !== getActiveUserId()) {
+      return { pulled: 0, aborted: true };
+    }
 
     let pulledCount = 0;
 
     // A. Merge transactions
     if (Array.isArray(data.transactions) && data.transactions.length > 0) {
       for (const t of data.transactions) {
-        // Only update if not currently modified in local syncQueue
-        const inQueue = await db.syncQueue.where({ entity: 'transactions', localId: t.localId }).first();
+        const inQueue = await db.syncQueue.where({ userId: myUserId, entity: 'transactions', localId: t.localId }).first();
         if (!inQueue) {
-          await db.transactions.put(t);
+          await db.transactions.put({ ...t, userId: myUserId, baseRevision: t.revision ?? 1 });
           pulledCount++;
         }
       }
@@ -160,9 +165,9 @@ export const pullDeltaChanges = async (forceFull = false) => {
     // B. Merge accounts
     if (Array.isArray(data.accounts) && data.accounts.length > 0) {
       for (const a of data.accounts) {
-        const inQueue = await db.syncQueue.where({ entity: 'accounts', localId: a.localId }).first();
+        const inQueue = await db.syncQueue.where({ userId: myUserId, entity: 'accounts', localId: a.localId }).first();
         if (!inQueue) {
-          await db.accounts.put(a);
+          await db.accounts.put({ ...a, userId: myUserId, baseRevision: a.revision ?? 1 });
           pulledCount++;
         }
       }
@@ -171,9 +176,9 @@ export const pullDeltaChanges = async (forceFull = false) => {
     // C. Merge tools (debts/loans/repayments)
     if (Array.isArray(data.tools) && data.tools.length > 0) {
       for (const tool of data.tools) {
-        const inQueue = await db.syncQueue.where({ entity: 'tools', localId: tool.localId }).first();
+        const inQueue = await db.syncQueue.where({ userId: myUserId, entity: 'tools', localId: tool.localId }).first();
         if (!inQueue) {
-          await db.tools.put(tool);
+          await db.tools.put({ ...tool, userId: myUserId });
           pulledCount++;
         }
       }

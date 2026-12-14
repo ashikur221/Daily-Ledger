@@ -25,7 +25,8 @@ import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import MarkdownRenderer from '../components/MarkdownRenderer';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
+import { getActiveUserId } from '../services/syncService';
 import {
   getNotificationSettings,
   enableSmartNotifications,
@@ -131,7 +132,7 @@ export default function AiPage() {
 
   const loadLocalExpenses = async () => {
     try {
-      const txs = await db.transactions.where('isDeleted').equals(0).toArray();
+      const txs = await getScopedRecords('transactions', getActiveUserId());
       setLocalExpenses(txs.filter((t) => t.type === 'expense' && t.category !== 'Banking'));
     } catch {}
   };

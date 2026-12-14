@@ -189,13 +189,6 @@ const syncTransactions = async (req, res) => {
   }
 };
 
-    res.json({ synced, failed, total: records.length });
-  } catch (err) {
-    console.error('Sync error:', err);
-    res.status(500).json({ message: 'Sync error' });
-  }
-};
-
 // POST /api/transactions/purge-seed
 // Deletes legacy dummy seed transactions and accounts for the authenticated user
 const purgeSeedData = async (req, res) => {

@@ -31,3 +31,30 @@ test('AuthContext.jsx uses canonical MongoDB _id for getUserKey and binds setAct
   assert.match(src, /const getUserKey = \(u\) => String\(u\?\._id \|\| u\?\.id \|\| ''\)/);
   assert.match(src, /setActiveUserId\(newKey\)/);
 });
+
+test('localDb.js exports getScopedRecords that blocks quarantined and unauthenticated reads', () => {
+  const src = fs.readFileSync(path.join(CLIENT_SRC, 'db/localDb.js'), 'utf8');
+  assert.match(src, /export async function getScopedRecords\(tableName, userId\)/);
+  assert.match(src, /if \(!userId \|\| userId === QUARANTINED_USER_ID\) return \[\]/);
+});
+
+test('syncService.js pullDeltaChanges scopes by activeUserId and fences stale responses', () => {
+  const src = fs.readFileSync(path.join(CLIENT_SRC, 'services/syncService.js'), 'utf8');
+  assert.match(src, /db\.transactions\.where\('userId'\)\.equals\(myUserId\)\.count\(\)/);
+  assert.match(src, /await db\.transactions\.put\(\{ \.\.\.t, userId: myUserId/);
+  assert.match(src, /await db\.accounts\.put\(\{ \.\.\.a, userId: myUserId/);
+});
+
+test('DashboardPage, accountService, AiPage, ReportsPage, SettingsPage use getScopedRecords', () => {
+  for (const rel of [
+    'services/accountService.js',
+    'pages/DashboardPage.jsx',
+    'pages/AiPage.jsx',
+    'pages/ReportsPage.jsx',
+    'pages/SettingsPage.jsx',
+    'services/budgetNotificationService.js',
+  ]) {
+    const src = fs.readFileSync(path.join(CLIENT_SRC, rel), 'utf8');
+    assert.match(src, /getScopedRecords\(/, `${rel} must use getScopedRecords`);
+  }
+});

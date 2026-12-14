@@ -45,10 +45,11 @@ export default function SettingsPage() {
     setExportLoading(true);
     try {
       // 1. Gather all local IndexedDB records
+      const uid = getActiveUserId();
       const [localTx, localAcc, localTools] = await Promise.all([
-        db.transactions.where('isDeleted').equals(0).toArray(),
-        db.accounts.where('isDeleted').equals(0).toArray(),
-        db.tools.where('isDeleted').equals(0).toArray(),
+        getScopedRecords('transactions', uid),
+        getScopedRecords('accounts', uid),
+        getScopedRecords('tools', uid),
       ]);
 
       // 2. If online, fetch full cloud dump to ensure 100% complete migration
