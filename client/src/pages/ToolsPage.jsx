@@ -2,9 +2,10 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { Banknote, Pencil, Trash2, CreditCard } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import { useAuth } from '../context/AuthContext';
-import { queueSync, syncTwoWay } from '../services/syncService';
+import { queueSync, getActiveUserId, syncTwoWay } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
@@ -55,7 +56,7 @@ export default function ToolsPage() {
   const loadToolsData = async () => {
     setLoading(true);
     try {
-      const local = await db.tools.where('isDeleted').equals(0).toArray();
+      const local = await getScopedRecords('tools', getActiveUserId());
       setTools(local);
 
       const accs = await getAllAccounts();
@@ -65,7 +66,7 @@ export default function ToolsPage() {
         // Safe 2-way sync that respects local unpushed changes
         syncTwoWay()
           .then(async () => {
-            const fresh = await db.tools.where('isDeleted').equals(0).toArray();
+            const fresh = await getScopedRecords('tools', getActiveUserId());
             setTools(fresh);
             const freshAccs = await getAllAccounts();
             setAvailableAccounts(freshAccs);
@@ -247,7 +248,7 @@ export default function ToolsPage() {
 
         const newRemaining = Math.max(0, num - actualRepaid);
 
-        const updatedRecord = {
+        const updatedRecord = preserveOwnership({
           ...editingDebt.raw,
           data: {
             ...editingDebt.raw.data,
@@ -261,7 +262,7 @@ export default function ToolsPage() {
           },
           synced: false,
           clientUpdatedAt: now,
-        };
+        }, editingDebt.raw);
 
         await db.tools.put(updatedRecord);
         await queueSync('tools', updatedRecord.localId);
@@ -271,7 +272,7 @@ export default function ToolsPage() {
           (t) => t.toolType === 'repayment' && t.data?.debtId === updatedRecord.localId
         );
         for (const rep of relatedRepayments) {
-          const updatedRep = {
+          const updatedRep = preserveOwnership({
             ...rep,
             data: {
               ...rep.data,
@@ -280,7 +281,7 @@ export default function ToolsPage() {
             },
             synced: false,
             clientUpdatedAt: now,
-          };
+          }, rep);
           await db.tools.put(updatedRep);
           await queueSync('tools', rep.localId);
         }
@@ -306,7 +307,7 @@ export default function ToolsPage() {
         toast.success(`Updated record for ${debtForm.person.trim()}`);
       } else {
         const localId = uuidv4();
-        const newRecord = {
+        const newRecord = stampOwnership({
           localId,
           toolType: 'debt',
           data: {
@@ -321,7 +322,7 @@ export default function ToolsPage() {
           synced: false,
           isDeleted: 0,
           clientUpdatedAt: now,
-        };
+        }, getActiveUserId());
 
         await db.tools.put(newRecord);
         await queueSync('tools', localId);
@@ -362,12 +363,12 @@ export default function ToolsPage() {
 
     try {
       const now = new Date();
-      const updatedDebt = {
+      const updatedDebt = preserveOwnership({
         ...record,
         isDeleted: 1,
         synced: false,
         clientUpdatedAt: now,
-      };
+      }, record);
       await db.tools.put(updatedDebt);
       await queueSync('tools', record.localId);
 
@@ -376,12 +377,12 @@ export default function ToolsPage() {
         (t) => t.toolType === 'repayment' && t.data?.debtId === debtId
       );
       for (const rep of relatedRepayments) {
-        const updatedRep = {
+        const updatedRep = preserveOwnership({
           ...rep,
           isDeleted: 1,
           synced: false,
           clientUpdatedAt: now,
-        };
+        }, rep);
         await db.tools.put(updatedRep);
         await queueSync('tools', rep.localId);
       }
@@ -437,7 +438,7 @@ export default function ToolsPage() {
       const now = new Date();
       const repayLocalId = uuidv4();
       const chosenAcc = (repayForm.account || '').trim();
-      const repayRecord = {
+      const repayRecord = stampOwnership({
         localId: repayLocalId,
         toolType: 'repayment',
         data: {
@@ -452,7 +453,7 @@ export default function ToolsPage() {
         synced: false,
         isDeleted: 0,
         clientUpdatedAt: now,
-      };
+      }, getActiveUserId());
       await db.tools.put(repayRecord);
       await queueSync('tools', repayLocalId);
 
@@ -469,7 +470,7 @@ export default function ToolsPage() {
 
       const newRepaid = (Number(targetDebt.repaid) || 0) + num;
       const newRemaining = Math.max(0, (Number(targetDebt.amount) || 0) - newRepaid);
-      const updatedDebt = {
+      const updatedDebt = preserveOwnership({
         ...targetDebt.raw,
         data: {
           ...targetDebt.raw.data,
@@ -478,7 +479,7 @@ export default function ToolsPage() {
         },
         synced: false,
         clientUpdatedAt: now,
-      };
+      }, targetDebt.raw);
       await db.tools.put(updatedDebt);
       await queueSync('tools', targetDebt.localId);
       refreshPendingCount();
@@ -513,12 +514,12 @@ export default function ToolsPage() {
 
     try {
       const now = new Date();
-      const updatedRepay = {
+      const updatedRepay = preserveOwnership({
         ...repayment.raw,
         isDeleted: 1,
         synced: false,
         clientUpdatedAt: now,
-      };
+      }, repayment.raw);
       await db.tools.put(updatedRepay);
       await queueSync('tools', repayment.localId);
 
@@ -548,7 +549,7 @@ export default function ToolsPage() {
           const origAmount = Number(targetDebt.data?.amount) || 0;
           const newRemaining = Math.max(0, origAmount - newRepaid);
 
-          updatedDebt = {
+          updatedDebt = preserveOwnership({
             ...targetDebt,
             data: {
               ...targetDebt.data,
@@ -557,7 +558,7 @@ export default function ToolsPage() {
             },
             synced: false,
             clientUpdatedAt: now,
-          };
+          }, targetDebt);
           await db.tools.put(updatedDebt);
           await queueSync('tools', targetDebt.localId);
         }

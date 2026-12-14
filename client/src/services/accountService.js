@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import db, { getScopedRecords } from '../db/localDb';
 import { queueSync, getActiveUserId } from './syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 
 /**
  * Fetch all active accounts from local Dexie database for the active user
@@ -38,12 +39,12 @@ export async function adjustAccountBalance(accountName, delta, defaultType = 'ba
 
     if (existing) {
       const newBal = (Number(existing.balance) || 0) + numDelta;
-      updatedAccount = {
+      updatedAccount = preserveOwnership({
         ...existing,
         balance: newBal,
         synced: false,
         clientUpdatedAt: now,
-      };
+      }, existing);
       await db.accounts.put(updatedAccount);
       await queueSync('accounts', updatedAccount.localId, 'update', updatedAccount);
     } else {
@@ -59,9 +60,8 @@ export async function adjustAccountBalance(accountName, delta, defaultType = 'ba
         detectedType = 'asset';
       }
 
-      updatedAccount = {
+      updatedAccount = stampOwnership({
         localId: uuidv4(),
-        userId: myUserId,
         name,
         type: detectedType,
         balance: numDelta,
@@ -71,7 +71,7 @@ export async function adjustAccountBalance(accountName, delta, defaultType = 'ba
         synced: false,
         isDeleted: 0,
         clientUpdatedAt: now,
-      };
+      }, myUserId);
       await db.accounts.add(updatedAccount);
       await queueSync('accounts', updatedAccount.localId, 'create', updatedAccount);
     }
@@ -128,7 +128,7 @@ export async function recordInterAccountTransfer({
   await adjustAccountBalance(toName, numAmount);
 
   // 3. Create a single audit transaction record of type 'transfer'
-  const transferTx = {
+  const transferTx = stampOwnership({
     localId: uuidv4(),
     type: 'transfer',
     amount: numAmount,
@@ -141,7 +141,7 @@ export async function recordInterAccountTransfer({
     synced: false,
     isDeleted: 0,
     clientUpdatedAt: now,
-  };
+  }, getActiveUserId());
 
   await db.transactions.add(transferTx);
   await queueSync('transactions', transferTx.localId, 'create', transferTx);

@@ -2,9 +2,10 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { Receipt, Search, X, Copy, Share2, Tag, Download, FileText, BarChart3 } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
-import { queueSync } from '../services/syncService';
+import { queueSync, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -99,12 +100,9 @@ export default function LedgerPage({ initialType = '' }) {
   const loadTransactions = async () => {
     setLoading(true);
     try {
-      // Load all non-deleted transactions from IndexedDB
-      const local = await db.transactions
-        .where('isDeleted')
-        .equals(0)
-        .reverse()
-        .sortBy('date');
+      // Load all non-deleted transactions for the active user from IndexedDB (C5)
+      const local = await getScopedRecords('transactions', getActiveUserId());
+      local.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
       setTransactions(local);
 
       // Load available accounts for the payment selector
@@ -126,17 +124,15 @@ export default function LedgerPage({ initialType = '' }) {
         api.get('/transactions?limit=2000').then(async ({ data }) => {
           if (data && data.transactions) {
             await db.transactions.bulkPut(
-              data.transactions.map((t) => ({
-                ...t,
-                synced: true,
-                isDeleted: t.isDeleted ? 1 : 0,
-              }))
+              data.transactions.map((t) =>
+                stampOwnership(
+                  { ...t, synced: true, isDeleted: t.isDeleted ? 1 : 0 },
+                  t.userId || getActiveUserId()
+                )
+              )
             );
-            const updated = await db.transactions
-              .where('isDeleted')
-              .equals(0)
-              .reverse()
-              .sortBy('date');
+            const updated = await getScopedRecords('transactions', getActiveUserId());
+            updated.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
             setTransactions(updated);
           }
         }).catch(() => {});
@@ -474,7 +470,7 @@ export default function LedgerPage({ initialType = '' }) {
 
     const localId = editTx?.localId || uuidv4();
     const chosenAccount = (form.account || 'Cash in Hand').trim();
-    const record = {
+    const baseTx = {
       localId,
       type: 'expense',
       amount: num,
@@ -486,6 +482,9 @@ export default function LedgerPage({ initialType = '' }) {
       isDeleted: 0,
       clientUpdatedAt: new Date(),
     };
+
+    // C1: stamp the active owner on create; preserve the original owner on update.
+    const record = editTx ? preserveOwnership(baseTx, editTx) : stampOwnership(baseTx, getActiveUserId());
 
     await db.transactions.put(record);
     await queueSync('transactions', localId);

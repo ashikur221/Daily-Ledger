@@ -17,9 +17,10 @@ import {
   FileText,
 } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
-import { queueSync, pullDeltaChanges } from '../services/syncService';
+import { queueSync, pullDeltaChanges, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
@@ -91,7 +92,7 @@ export default function ProductivityPage({ section = '' }) {
 
   const loadLocalData = async () => {
     try {
-      let allTools = await db.tools.where('isDeleted').equals(0).toArray();
+      let allTools = await getScopedRecords('tools', getActiveUserId());
       let localTodos = allTools.filter((t) => t.toolType === 'todo');
       let localVault = allTools.filter((t) => t.toolType === 'vault_item');
       setTodos(localTodos);
@@ -101,7 +102,7 @@ export default function ProductivityPage({ section = '' }) {
       if (localVault.length === 0 && isOnline) {
         pullDeltaChanges(true).then(async (res) => {
           if (res?.pulled > 0) {
-            allTools = await db.tools.where('isDeleted').equals(0).toArray();
+            allTools = await getScopedRecords('tools', getActiveUserId());
             setTodos(allTools.filter((t) => t.toolType === 'todo'));
             setVaultItems(allTools.filter((t) => t.toolType === 'vault_item'));
           }
@@ -132,7 +133,7 @@ export default function ProductivityPage({ section = '' }) {
       clientUpdatedAt: new Date(),
     };
 
-    await db.tools.put(todoRecord);
+    await db.tools.put(stampOwnership(todoRecord, getActiveUserId()));
     await queueSync('tools', localId);
     refreshPendingCount();
 
@@ -162,7 +163,7 @@ export default function ProductivityPage({ section = '' }) {
       clientUpdatedAt: new Date(),
     };
 
-    await db.tools.put(updatedRecord);
+    await db.tools.put(preserveOwnership(updatedRecord, todo));
     await queueSync('tools', todo.localId);
     refreshPendingCount();
 
@@ -189,7 +190,13 @@ export default function ProductivityPage({ section = '' }) {
     });
     if (!ok) return;
 
-    await db.tools.update(localId, { isDeleted: 1, synced: false });
+    const existingTodo = typeof item === 'object' && item ? item : await db.tools.get(localId);
+    await db.tools.put(
+      preserveOwnership(
+        { ...existingTodo, isDeleted: 1, synced: false, clientUpdatedAt: new Date() },
+        existingTodo
+      )
+    );
     await queueSync('tools', localId);
     refreshPendingCount();
 
@@ -275,7 +282,7 @@ export default function ProductivityPage({ section = '' }) {
         clientUpdatedAt: new Date(),
       };
 
-      await db.tools.put(vaultRecord);
+      await db.tools.put(stampOwnership(vaultRecord, getActiveUserId()));
       await queueSync('tools', localId);
       refreshPendingCount();
 
@@ -324,7 +331,13 @@ export default function ProductivityPage({ section = '' }) {
     });
     if (!ok) return;
 
-    await db.tools.update(localId, { isDeleted: 1, synced: false });
+    const existingVault = typeof item === 'object' && item ? item : await db.tools.get(localId);
+    await db.tools.put(
+      preserveOwnership(
+        { ...existingVault, isDeleted: 1, synced: false, clientUpdatedAt: new Date() },
+        existingVault
+      )
+    );
     await queueSync('tools', localId);
     refreshPendingCount();
 

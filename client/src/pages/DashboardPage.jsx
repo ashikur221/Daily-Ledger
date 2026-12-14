@@ -9,6 +9,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
 import { queueSync, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import api from '../services/api';
 import { markStartup } from '../utils/startupPerf';
@@ -215,7 +216,8 @@ export default function DashboardPage() {
 
     const localId = editingTx?.localId || uuidv4();
     const chosenAcc = (expenseForm.account || 'Cash in Hand').trim();
-    const newTx = {
+    // Stamp ownership on create; preserve the original owner on update (C1).
+    const baseTx = {
       localId,
       type: 'expense',
       amount: numAmount,
@@ -227,6 +229,9 @@ export default function DashboardPage() {
       isDeleted: 0,
       clientUpdatedAt: new Date(),
     };
+    const newTx = editingTx
+      ? preserveOwnership(baseTx, editingTx)
+      : stampOwnership(baseTx, getActiveUserId());
 
     try {
       await db.transactions.put(newTx);

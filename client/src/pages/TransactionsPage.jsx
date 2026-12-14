@@ -4,9 +4,10 @@ import { v4 as uuidv4 } from 'uuid';
 import { ListOrdered, Receipt, Search, Tag, X } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
 import DateFilterBar from '../components/DateFilterBar';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
-import { queueSync } from '../services/syncService';
+import { queueSync, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -69,11 +70,8 @@ export default function TransactionsPage() {
   const loadTransactions = async () => {
     setLoading(true);
     try {
-      const local = await db.transactions
-        .where('isDeleted')
-        .equals(0)
-        .reverse()
-        .sortBy('date');
+      const local = await getScopedRecords('transactions', getActiveUserId());
+      local.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
       setTransactions(local);
 
       getAllAccounts().then((accs) => {
@@ -84,17 +82,15 @@ export default function TransactionsPage() {
         api.get('/transactions?limit=2000').then(async ({ data }) => {
           if (data && data.transactions) {
             await db.transactions.bulkPut(
-              data.transactions.map((t) => ({
-                ...t,
-                synced: true,
-                isDeleted: t.isDeleted ? 1 : 0,
-              }))
+              data.transactions.map((t) =>
+                stampOwnership(
+                  { ...t, synced: true, isDeleted: t.isDeleted ? 1 : 0 },
+                  t.userId || getActiveUserId()
+                )
+              )
             );
-            const updated = await db.transactions
-              .where('isDeleted')
-              .equals(0)
-              .reverse()
-              .sortBy('date');
+            const updated = await getScopedRecords('transactions', getActiveUserId());
+            updated.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
             setTransactions(updated);
           }
         }).catch(() => {});
@@ -289,7 +285,7 @@ export default function TransactionsPage() {
 
     const localId = editTx?.localId || uuidv4();
     const chosenAccount = (form.account || 'Cash in Hand').trim();
-    const record = {
+    const baseTx = {
       localId,
       type: 'expense',
       amount: num,
@@ -301,6 +297,9 @@ export default function TransactionsPage() {
       isDeleted: 0,
       clientUpdatedAt: new Date(),
     };
+
+    // C1: stamp the active owner on create; preserve the original owner on update.
+    const record = editTx ? preserveOwnership(baseTx, editTx) : stampOwnership(baseTx, getActiveUserId());
 
     await db.transactions.put(record);
     await queueSync('transactions', localId);

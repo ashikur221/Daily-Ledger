@@ -1,4 +1,13 @@
 import Dexie from 'dexie';
+import {
+  QUARANTINED_USER_ID,
+  isUsableUserId,
+  normalizeUserId,
+  migrateRecordOwnership,
+} from './userScope';
+
+// Re-exported so callers keep a single import surface for the DB layer.
+export { QUARANTINED_USER_ID };
 
 // Local IndexedDB database — the offline-first local store
 export const db = new Dexie('DailyLedgerDB');
@@ -21,29 +30,24 @@ db.version(2).stores({
   notifications: 'id, type, isRead, createdAt, dedupeKey, relatedTransactionId',
 });
 
-export const QUARANTINED_USER_ID = '__quarantined__';
-
 export async function getScopedRecords(tableName, userId) {
-  if (!userId || userId === QUARANTINED_USER_ID) return [];
+  const owner = normalizeUserId(userId);
+  if (!isUsableUserId(owner)) return [];
   return db[tableName]
     .where('userId')
-    .equals(String(userId))
+    .equals(owner)
     .filter((r) => !r.isDeleted)
     .toArray();
 }
 
 export async function migrateV2ToV3(tx) {
-  const tables = ['transactions', 'accounts', 'tools', 'syncQueue'];
+  // notifications are included so legacy rows are quarantined rather than left
+  // ownerless (which would make them leak into, or vanish from, user views).
+  const tables = ['transactions', 'accounts', 'tools', 'notifications', 'syncQueue'];
   for (const tableName of tables) {
+    const withRevision = tableName === 'transactions' || tableName === 'accounts';
     await tx.table(tableName).toCollection().modify((record) => {
-      if (typeof record.userId !== 'string' || !record.userId.trim()) {
-        record.userId = QUARANTINED_USER_ID;
-      }
-      if (tableName === 'transactions' || tableName === 'accounts') {
-        if (record.baseRevision === undefined) {
-          record.baseRevision = typeof record.revision === 'number' ? record.revision : null;
-        }
-      }
+      migrateRecordOwnership(record, { withRevision });
     });
   }
 }

@@ -25,7 +25,7 @@ import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import MarkdownRenderer from '../components/MarkdownRenderer';
-import db, { getScopedRecords } from '../db/localDb';
+import { getScopedRecords } from '../db/localDb';
 import { getActiveUserId } from '../services/syncService';
 import {
   getNotificationSettings,
@@ -293,7 +293,7 @@ export default function AiPage() {
 
       let fallbackSummary = '';
       try {
-        const txs = (await db.transactions?.toArray()) || [];
+        const txs = await getScopedRecords('transactions', getActiveUserId());
         const activeTxs = txs.filter((t) => !t.isDeleted);
         const totalExpense = activeTxs
           .filter((t) => t.type === 'expense')

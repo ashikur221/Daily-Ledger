@@ -16,9 +16,10 @@ import {
 import { ICON_STROKE } from '../components/AppIcons';
 import DateFilterBar from '../components/DateFilterBar';
 import { formatDateGroupHeading, getTransactionTime } from '../components/TransactionRow';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
-import { queueSync } from '../services/syncService';
+import { queueSync, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -60,11 +61,8 @@ export default function DepositsPage() {
   const loadDeposits = async () => {
     setLoading(true);
     try {
-      const local = await db.transactions
-        .where('isDeleted')
-        .equals(0)
-        .reverse()
-        .sortBy('date');
+      const local = await getScopedRecords('transactions', getActiveUserId());
+      local.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
       setTransactions(local);
 
       // Load available accounts
@@ -78,17 +76,15 @@ export default function DepositsPage() {
           .then(async ({ data }) => {
             if (data && data.transactions) {
               await db.transactions.bulkPut(
-                data.transactions.map((t) => ({
-                  ...t,
-                  synced: true,
-                  isDeleted: t.isDeleted ? 1 : 0,
-                }))
+                data.transactions.map((t) =>
+                  stampOwnership(
+                    { ...t, synced: true, isDeleted: t.isDeleted ? 1 : 0 },
+                    t.userId || getActiveUserId()
+                  )
+                )
               );
-              const updated = await db.transactions
-                .where('isDeleted')
-                .equals(0)
-                .reverse()
-                .sortBy('date');
+              const updated = await getScopedRecords('transactions', getActiveUserId());
+              updated.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
               setTransactions(updated);
             }
           })
@@ -263,8 +259,8 @@ export default function DepositsPage() {
       const chosenAcc = (incomeForm.account || 'Cash in Hand').trim();
 
       if (editingTx) {
-        // Update existing deposit
-        const updated = {
+        // Update existing deposit (C1: preserve the original owner)
+        const updated = preserveOwnership({
           ...editingTx,
           amount: numAmount,
           account: chosenAcc,
@@ -272,7 +268,7 @@ export default function DepositsPage() {
           date: new Date(incomeForm.date),
           synced: false,
           clientUpdatedAt: new Date(),
-        };
+        }, editingTx);
 
         await db.transactions.put(updated);
         await queueSync('transactions', updated.localId, 'update', updated);
@@ -288,8 +284,8 @@ export default function DepositsPage() {
         );
         toast.success(`Income updated: ৳${numAmount.toLocaleString('en-US')}`);
       } else {
-        // Add new deposit
-        const newRecord = {
+        // Add new deposit (C1: stamp the active owner)
+        const newRecord = stampOwnership({
           localId: uuidv4(),
           type: 'income',
           amount: numAmount,
@@ -300,7 +296,7 @@ export default function DepositsPage() {
           synced: false,
           isDeleted: 0,
           clientUpdatedAt: new Date(),
-        };
+        }, getActiveUserId());
 
         await db.transactions.add(newRecord);
         await queueSync('transactions', newRecord.localId, 'create', newRecord);
@@ -334,7 +330,7 @@ export default function DepositsPage() {
     if (!ok) return;
 
     try {
-      const updated = { ...tx, isDeleted: 1, synced: false, clientUpdatedAt: new Date() };
+      const updated = preserveOwnership({ ...tx, isDeleted: 1, synced: false, clientUpdatedAt: new Date() }, tx);
       await db.transactions.put(updated);
       await queueSync('transactions', tx.localId, 'delete', { localId: tx.localId });
 

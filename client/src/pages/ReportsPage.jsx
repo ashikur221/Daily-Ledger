@@ -4,6 +4,7 @@ import { ICON_STROKE } from '../components/AppIcons';
 import db, { getScopedRecords } from '../db/localDb';
 import { getActiveUserId } from '../services/syncService';
 import { queueSync } from '../services/syncService';
+import { preserveOwnership } from '../db/userScope';
 import { useToast } from '../context/ToastContext';
 
 const INSIGHT_CATEGORIES = [
@@ -97,14 +98,19 @@ export default function ReportsPage() {
     return suggestedCategory(e.note || e.title);
   };
 
-  const handleCategoryChange = async (id, newCat) => {
+  const handleCategoryChange = async (record, newCat) => {
+    const id = record.localId || record._id || record.id;
     const updated = { ...categoryOverrides, [id]: newCat };
     setCategoryOverrides(updated);
     localStorage.setItem('daily_ledger_cat_overrides', JSON.stringify(updated));
 
     // Also persist directly into IndexedDB and cloud sync queue
     try {
-      await db.transactions.update(id, { category: newCat, synced: false, clientUpdatedAt: new Date() });
+      const scoped = preserveOwnership(
+        { ...record, category: newCat, synced: false, clientUpdatedAt: new Date() },
+        record
+      );
+      await db.transactions.put(scoped);
       await queueSync('transactions', id, 'update', { localId: id, category: newCat });
       window.dispatchEvent(new CustomEvent('daily_ledger:data_updated'));
     } catch {}
@@ -537,7 +543,7 @@ export default function ReportsPage() {
                       padding: '0 10px',
                     }}
                     value={curCat}
-                    onChange={(ev) => handleCategoryChange(e.localId || e._id, ev.target.value)}
+                    onChange={(ev) => handleCategoryChange(e, ev.target.value)}
                   >
                     {INSIGHT_CATEGORIES.map((cat) => (
                       <option key={cat} value={cat}>

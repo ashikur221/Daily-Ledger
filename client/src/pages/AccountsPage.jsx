@@ -19,9 +19,10 @@ import {
   Pencil,
 } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
-import { queueSync } from '../services/syncService';
+import { queueSync, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { recordInterAccountTransfer } from '../services/accountService';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -89,12 +90,12 @@ export default function AccountsPage() {
   const loadAllData = async () => {
     setLoading(true);
     try {
-      // 1. Load accounts from db
-      const localAcc = await db.accounts.where('isDeleted').equals(0).toArray();
+      // 1. Load accounts for the active user from db (C5)
+      const localAcc = await getScopedRecords('accounts', getActiveUserId());
       setAccounts(localAcc);
 
-      // 2. Load all transactions
-      const txs = await db.transactions.where('isDeleted').equals(0).toArray();
+      // 2. Load all transactions for the active user
+      const txs = await getScopedRecords('transactions', getActiveUserId());
       setAllTransactions(txs);
 
       if (isOnline) {
@@ -103,13 +104,14 @@ export default function AccountsPage() {
           .then(async ({ data }) => {
             if (data?.accounts) {
               await db.accounts.bulkPut(
-                data.accounts.map((a) => ({
-                  ...a,
-                  synced: true,
-                  isDeleted: a.isDeleted ? 1 : 0,
-                }))
+                data.accounts.map((a) =>
+                  stampOwnership(
+                    { ...a, synced: true, isDeleted: a.isDeleted ? 1 : 0 },
+                    a.userId || getActiveUserId()
+                  )
+                )
               );
-              const freshAcc = await db.accounts.where('isDeleted').equals(0).toArray();
+              const freshAcc = await getScopedRecords('accounts', getActiveUserId());
               setAccounts(freshAcc);
             }
           })
@@ -335,7 +337,7 @@ export default function AccountsPage() {
     try {
       const now = new Date();
       if (editingAccount) {
-        const updated = {
+        const updated = preserveOwnership({
           ...editingAccount,
           name: cleanName,
           type: accountForm.type,
@@ -349,7 +351,7 @@ export default function AccountsPage() {
           documentType: accountForm.documentType || '',
           synced: false,
           clientUpdatedAt: now,
-        };
+        }, editingAccount);
         await db.accounts.put(updated);
         await queueSync('accounts', updated.localId, 'update', updated);
         refreshPendingCount();
@@ -359,7 +361,7 @@ export default function AccountsPage() {
         );
         toast.success(`Account "${cleanName}" updated.`);
       } else {
-        const newAcc = {
+        const newAcc = stampOwnership({
           localId: uuidv4(),
           name: cleanName,
           type: accountForm.type,
@@ -374,7 +376,7 @@ export default function AccountsPage() {
           synced: false,
           isDeleted: 0,
           clientUpdatedAt: now,
-        };
+        }, getActiveUserId());
         await db.accounts.add(newAcc);
         await queueSync('accounts', newAcc.localId, 'create', newAcc);
         refreshPendingCount();
@@ -404,7 +406,7 @@ export default function AccountsPage() {
     if (!ok) return;
 
     try {
-      const updated = { ...acc, isDeleted: 1, synced: false, clientUpdatedAt: new Date() };
+      const updated = preserveOwnership({ ...acc, isDeleted: 1, synced: false, clientUpdatedAt: new Date() }, acc);
       await db.accounts.put(updated);
       await queueSync('accounts', acc.localId, 'delete', { localId: acc.localId });
       refreshPendingCount();

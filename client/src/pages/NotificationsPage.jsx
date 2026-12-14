@@ -18,6 +18,8 @@ import {
 import { CategoryIcon, ICON_STROKE } from '../components/AppIcons';
 import { formatDateGroupHeading } from '../components/TransactionRow';
 import db from '../db/localDb';
+import { isRecordVisibleToUser } from '../db/userScope';
+import { getActiveUserId } from '../services/syncService';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
 import {
@@ -95,7 +97,7 @@ export default function NotificationsPage() {
       .get(txId)
       .then((tx) => {
         if (!active) return;
-        if (tx && !tx.isDeleted) {
+        if (tx && isRecordVisibleToUser(tx, getActiveUserId())) {
           setLiveRelatedTx({ id: txId, tx });
         } else {
           setLiveRelatedTx({ id: txId, tx: selectedNotification?.relatedTransaction || null });

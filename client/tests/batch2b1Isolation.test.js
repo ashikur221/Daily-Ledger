@@ -8,12 +8,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLIENT_SRC = path.resolve(__dirname, '../src');
 
 test('localDb.js defines Dexie v3 with userId, baseRevision, syncConflicts, and quarantine migration', () => {
-  const src = fs.readFileSync(path.join(CLIENT_SRC, 'db/localDb.js'), 'utf8');
-  assert.match(src, /QUARANTINED_USER_ID = '__quarantined__'/);
-  assert.match(src, /db\.version\(3\)/);
-  assert.match(src, /syncConflicts:\s*'\+\+id, userId, entity, localId, code, createdAt'/);
-  assert.match(src, /record\.userId = QUARANTINED_USER_ID/);
-  assert.doesNotMatch(src, /daily_ledger_active_user_id/);
+  const dbSrc = fs.readFileSync(path.join(CLIENT_SRC, 'db/localDb.js'), 'utf8');
+  const scopeSrc = fs.readFileSync(path.join(CLIENT_SRC, 'db/userScope.js'), 'utf8');
+  // The quarantine sentinel and the ownership migration are owned by the pure
+  // userScope module; localDb.js only consumes them.
+  assert.match(scopeSrc, /QUARANTINED_USER_ID = '__quarantined__'/);
+  assert.match(scopeSrc, /record\.userId = QUARANTINED_USER_ID/);
+  assert.match(dbSrc, /db\.version\(3\)/);
+  assert.match(dbSrc, /syncConflicts:\s*'\+\+id, userId, entity, localId, code, createdAt'/);
+  assert.doesNotMatch(dbSrc, /daily_ledger_active_user_id/);
 });
 
 test('syncService.js implements userId scoping, syncEpoch fencing, and preserves syncQueue on clearLocalUserData', () => {
@@ -35,7 +38,7 @@ test('AuthContext.jsx uses canonical MongoDB _id for getUserKey and binds setAct
 test('localDb.js exports getScopedRecords that blocks quarantined and unauthenticated reads', () => {
   const src = fs.readFileSync(path.join(CLIENT_SRC, 'db/localDb.js'), 'utf8');
   assert.match(src, /export async function getScopedRecords\(tableName, userId\)/);
-  assert.match(src, /if \(!userId \|\| userId === QUARANTINED_USER_ID\) return \[\]/);
+  assert.match(src, /if \(!isUsableUserId\(owner\)\) return \[\]/);
 });
 
 test('syncService.js pullDeltaChanges scopes by activeUserId and fences stale responses', () => {

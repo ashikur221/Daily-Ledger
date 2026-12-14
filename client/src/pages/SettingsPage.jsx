@@ -4,9 +4,10 @@ import { ICON_STROKE } from '../components/AppIcons';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
-import { syncTwoWay, flushSyncQueue, clearLocalUserData } from '../services/syncService';
+import { syncTwoWay, flushSyncQueue, getActiveUserId } from '../services/syncService';
+import { stampOwnership } from '../db/userScope';
 
 export default function SettingsPage() {
   const { user, logout, isOnline, refreshPendingCount } = useAuth();
@@ -26,10 +27,9 @@ export default function SettingsPage() {
     setSyncLoading(true);
     try {
       await flushSyncQueue().catch(() => {});
-      const pending = await db.syncQueue.count();
-      if (pending === 0) {
-        await clearLocalUserData();
-      }
+      // A forced full pull ignores the local sync cursor, so the active identity
+      // is kept bound instead of being cleared mid-operation (C2). Clearing it
+      // here would leave the following scoped pull with no owner.
       const res = await syncTwoWay(true);
       if (refreshPendingCount) refreshPendingCount();
       toast.success(`Synced all ${res.pulled} records from cloud!`);
@@ -132,47 +132,65 @@ export default function SettingsPage() {
         serverRes = data;
       }
 
-      // 2. Update local IndexedDB (Dexie)
-      if (importMode === 'replace') {
-        await Promise.all([
-          db.transactions.clear(),
-          db.accounts.clear(),
-          db.tools.clear(),
-          db.syncQueue.clear(),
-        ]);
+      // 2. Update local IndexedDB (Dexie) for the active user only.
+      // Never clear another user's local records to resolve an import.
+      const uid = getActiveUserId();
+      if (importMode === 'replace' && uid) {
+        await Promise.all(
+          ['transactions', 'accounts', 'tools', 'syncQueue'].map(async (table) => {
+            const keys = await db[table].where('userId').equals(uid).primaryKeys();
+            if (keys.length > 0) await db[table].bulkDelete(keys);
+          })
+        );
       }
 
-      // Put records locally with synced flag
-      if (transactions.length > 0) {
+      // Put records locally with synced flag, stamping the active owner so
+      // imported rows are never left ownerless or assigned to another user.
+      if (transactions.length > 0 && uid) {
         await db.transactions.bulkPut(
-          transactions.map((t) => ({
-            ...t,
-            localId: t.localId || t.id || t._id?.toString(),
-            synced: true,
-            isDeleted: t.isDeleted ? 1 : 0,
-          }))
+          transactions.map((t) =>
+            stampOwnership(
+              {
+                ...t,
+                localId: t.localId || t.id || t._id?.toString(),
+                synced: true,
+                isDeleted: t.isDeleted ? 1 : 0,
+              },
+              uid
+            )
+          )
         );
       }
 
-      if (accounts.length > 0) {
+      if (accounts.length > 0 && uid) {
         await db.accounts.bulkPut(
-          accounts.map((a) => ({
-            ...a,
-            localId: a.localId || a.id || a._id?.toString(),
-            synced: true,
-            isDeleted: a.isDeleted ? 1 : 0,
-          }))
+          accounts.map((a) =>
+            stampOwnership(
+              {
+                ...a,
+                localId: a.localId || a.id || a._id?.toString(),
+                synced: true,
+                isDeleted: a.isDeleted ? 1 : 0,
+              },
+              uid
+            )
+          )
         );
       }
 
-      if (tools.length > 0) {
+      if (tools.length > 0 && uid) {
         await db.tools.bulkPut(
-          tools.map((tl) => ({
-            ...tl,
-            localId: tl.localId || tl.id || tl._id?.toString(),
-            synced: true,
-            isDeleted: tl.isDeleted ? 1 : 0,
-          }))
+          tools.map((tl) =>
+            stampOwnership(
+              {
+                ...tl,
+                localId: tl.localId || tl.id || tl._id?.toString(),
+                synced: true,
+                isDeleted: tl.isDeleted ? 1 : 0,
+              },
+              uid
+            )
+          )
         );
       }
 
