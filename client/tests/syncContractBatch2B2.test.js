@@ -16,9 +16,11 @@ test('C3: pullDeltaChanges preserves the server revision as baseRevision (no bli
 test('C4: flushSyncQueue persists server conflicts to syncConflicts', () => {
   const src = fs.readFileSync(SYNC_SRC, 'utf8');
   assert.match(src, /const conflicts = Array\.isArray\(data\.conflicts\) \? data\.conflicts : \[\]/);
-  assert.match(src, /db\.syncConflicts\.add\(\{/);
+  // Rows are either added or de-duplicated onto an existing row.
+  assert.match(src, /db\.syncConflicts\.(add|update)\(/);
   assert.match(src, /resolution: conflict\.serverRecord \? 'server_wins' : 'pending'/);
-  assert.match(src, /localRecord: localRecord \|\| null/);
+  // The rejected local record is always retained (never replaced by null).
+  assert.match(src, /localRecord: localRecord \|\| existingConflict\?\.localRecord \|\| null/);
 });
 
 test('C4: conflicted records are removed from the syncQueue so they stop retrying', () => {

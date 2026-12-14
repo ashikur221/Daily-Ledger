@@ -104,21 +104,41 @@ export const flushSyncQueue = async () => {
       // record (server-wins) while the rejected local version is retained in
       // syncConflicts for later review — nothing is silently discarded.
       const conflicts = Array.isArray(data.conflicts) ? data.conflicts : [];
-      await Promise.all(
-        conflicts.map(async (conflict) => {
+      for (const conflict of conflicts) {
+        try {
           const localRecord = await db[entity].get(conflict.localId);
-          await db.syncConflicts.add({
+
+          // Dedupe: a conflict that recurs across retries updates its single row
+          // instead of piling up duplicates. The first captured local snapshot is
+          // never replaced by null, so the original rejected edit is always kept.
+          const existingConflict = await db.syncConflicts
+            .where({ userId: myUserId, entity, localId: conflict.localId })
+            .first();
+
+          const conflictRow = {
             userId: myUserId,
             entity,
             localId: conflict.localId,
             code: conflict.code || 'REVISION_CONFLICT',
             serverRevision: conflict.serverRevision ?? null,
             serverRecord: conflict.serverRecord || null,
-            localRecord: localRecord || null,
+            localRecord: localRecord || existingConflict?.localRecord || null,
             resolution: conflict.serverRecord ? 'server_wins' : 'pending',
             createdAt: new Date(),
-          });
+          };
 
+          // Persist the conflict FIRST so the rejected local version is durable
+          // before the live record is touched. If this throws, the queue row is
+          // left intact and the write stays retryable — nothing is lost.
+          if (existingConflict) {
+            await db.syncConflicts.update(existingConflict.id, conflictRow);
+          } else {
+            await db.syncConflicts.add(conflictRow);
+          }
+
+          // Guard against a missing server record: only converge when an
+          // authoritative copy exists. A missing server record must never
+          // overwrite or drop the preserved local edit.
           if (conflict.serverRecord) {
             await db[entity].put({
               ...conflict.serverRecord,
@@ -126,12 +146,28 @@ export const flushSyncQueue = async () => {
               synced: true,
               baseRevision: conflict.serverRecord.revision ?? conflict.serverRevision ?? 1,
             });
+          } else {
+            console.warn('Sync conflict without a server record; local edit preserved for review:', conflict.localId);
           }
+
+          // De-queue only AFTER the conflict (and its local snapshot) is safely
+          // persisted. This stops the infinite retry loop while keeping the record
+          // recoverable from syncConflicts.
           await db.syncQueue
             .where({ userId: myUserId, entity, localId: conflict.localId })
             .delete();
-        })
-      );
+        } catch (conflictErr) {
+          // A failure applying one conflict must not discard anything: the queue
+          // row is only removed after persistence succeeded, so on error the write
+          // remains queued and the local record is untouched.
+          console.error('Failed to persist sync conflict:', conflictErr);
+        }
+      }
+      if (conflicts.length > 0) {
+        window.dispatchEvent(
+          new CustomEvent('daily_ledger:conflicts_updated', { detail: { count: conflicts.length } })
+        );
+      }
 
       totalSynced += (data.synced || []).length;
       totalFailed += data.failed || 0;
@@ -289,6 +325,60 @@ export const getPendingCount = async () => {
   const myUserId = getActiveUserId();
   if (!myUserId) return 0;
   return db.syncQueue.where('userId').equals(myUserId).count();
+};
+
+/**
+ * C4: list unresolved sync conflicts for the active user (newest first). Each row
+ * keeps the rejected local record (`localRecord`) alongside the authoritative
+ * `serverRecord`, so a losing edit can be inspected and restored rather than
+ * silently discarded. Scoped strictly to the active user.
+ */
+export const getUnresolvedConflicts = async () => {
+  const myUserId = getActiveUserId();
+  if (!myUserId) return [];
+  const rows = await db.syncConflicts.where('userId').equals(myUserId).toArray();
+  return rows.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+};
+
+/**
+ * C4: discard a conflict by keeping the server version (already applied locally).
+ * Only the active user's own conflict rows can be removed.
+ */
+export const dismissConflict = async (conflictId) => {
+  const myUserId = getActiveUserId();
+  if (!myUserId) return { dismissed: false };
+  const conflict = await db.syncConflicts.get(conflictId);
+  if (!conflict || conflict.userId !== myUserId) return { dismissed: false };
+  await db.syncConflicts.delete(conflictId);
+  window.dispatchEvent(new CustomEvent('daily_ledger:conflicts_updated'));
+  return { dismissed: true };
+};
+
+/**
+ * C4: restore the rejected local version of a conflicted record and re-queue it
+ * for a revision-protected retry. The retry is rebased onto the current server
+ * revision so it either succeeds or surfaces a fresh, recoverable conflict —
+ * never a silent last-writer-wins overwrite. Scoped to the active user.
+ */
+export const restoreConflict = async (conflictId) => {
+  const myUserId = getActiveUserId();
+  if (!myUserId) return { restored: false };
+  const conflict = await db.syncConflicts.get(conflictId);
+  if (!conflict || conflict.userId !== myUserId) return { restored: false };
+  const local = conflict.localRecord;
+  if (!local) return { restored: false };
+
+  const payload = { ...local, userId: myUserId, synced: false };
+  if (conflict.entity === 'transactions' || conflict.entity === 'accounts') {
+    const current = await db[conflict.entity].get(conflict.localId);
+    payload.baseRevision =
+      current?.baseRevision ?? current?.revision ?? conflict.serverRevision ?? null;
+  }
+  await db[conflict.entity].put(payload);
+  await db.syncConflicts.delete(conflictId);
+  await queueSync(conflict.entity, conflict.localId);
+  window.dispatchEvent(new CustomEvent('daily_ledger:conflicts_updated'));
+  return { restored: true };
 };
 
 /**

@@ -229,8 +229,13 @@ export default function DashboardPage() {
       isDeleted: 0,
       clientUpdatedAt: new Date(),
     };
+    // C7/C3: carry the authoritative base revision onto updates so the
+    // revision-protected sync queue sends the correct expectedRevision.
     const newTx = editingTx
-      ? preserveOwnership(baseTx, editingTx)
+      ? preserveOwnership(
+          { ...baseTx, baseRevision: editingTx.baseRevision ?? editingTx.revision ?? null },
+          editingTx
+        )
       : stampOwnership(baseTx, getActiveUserId());
 
     try {
@@ -243,15 +248,23 @@ export default function DashboardPage() {
       }
       await adjustAccountBalance(chosenAcc, -numAmount);
 
-      if (isOnline) {
+      // C7: updates are pushed ONLY through the revision-protected sync queue
+      // (queueSync above). There is intentionally no direct PUT here — a stale
+      // direct write used to succeed silently (last-writer-wins) and de-queue the
+      // guarded push. Creates stay conflict-free (the server keys on localId and
+      // de-duplicates identical creates), so they are still sent immediately for a
+      // fast first sync.
+      if (isOnline && !editingTx) {
         try {
-          if (editingTx) {
-            await api.put(`/transactions/${localId}`, newTx);
-          } else {
-            await api.post('/transactions', newTx);
-          }
-          await db.transactions.update(localId, { synced: true });
-          await db.syncQueue.where({ entity: 'transactions', localId }).delete();
+          const { data } = await api.post('/transactions', newTx);
+          const rev = data?.transaction?.revision;
+          await db.transactions.update(localId, {
+            synced: true,
+            ...(rev !== undefined ? { baseRevision: rev, revision: rev } : {}),
+          });
+          await db.syncQueue
+            .where({ userId: getActiveUserId(), entity: 'transactions', localId })
+            .delete();
         } catch {}
       }
 
@@ -283,13 +296,10 @@ export default function DashboardPage() {
     // Revert account deduction so money returns to account balance
     await adjustAccountBalance(entry.account || 'Cash in Hand', Number(entry.amount));
 
-    if (isOnline) {
-      try {
-        await api.delete(`/transactions/${entry.localId}`);
-        await db.transactions.update(entry.localId, { synced: true });
-        await db.syncQueue.where({ entity: 'transactions', localId: entry.localId }).delete();
-      } catch {}
-    }
+    // C7: deletes are pushed ONLY through the revision-protected sync queue
+    // (queueSync above) which sends the protocol version + expectedRevision and
+    // surfaces a recoverable conflict if the server copy has moved on. The direct
+    // DELETE was removed because it bypassed that protection and silently won.
 
     toast.info('Entry deleted');
     loadDashboardData();

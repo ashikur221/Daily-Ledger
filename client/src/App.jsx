@@ -21,6 +21,7 @@ import {
 import { ICON_STROKE } from './components/AppIcons';
 import ScrollToTop from './components/ScrollToTop';
 import PageTransition from './components/PageTransition';
+import SyncConflictBanner from './components/SyncConflictBanner';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider, useToast } from './context/ToastContext';
 import { ConfirmProvider } from './context/ConfirmContext';
@@ -387,6 +388,8 @@ function AppContent() {
 
       {/* Main Routed Content Area with Global Page Transition */}
       <main className="main-content">
+        {/* C4: surface unresolved sync conflicts so losing writes are inspectable/restorable */}
+        <SyncConflictBanner />
         <React.Suspense fallback={<RouteSuspenseFallback />}>
           <PageTransition>
             {(displayLocation) => (
