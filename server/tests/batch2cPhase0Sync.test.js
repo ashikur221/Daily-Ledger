@@ -252,6 +252,51 @@ test('L2: legacy account snapshot on a non-snapshot account is refused, persiste
   }
 });
 
+test('L2: an account write that loses the concurrent revision race is counted as failed, never synced (runtime)', async () => {
+  const origFindOne = Account.findOne;
+  const origFindOneAndUpdate = Account.findOneAndUpdate;
+
+  // The account exists and is snapshot-authoritative, so the balance-refusal
+  // path is not involved — this isolates the revision-race classification.
+  Account.findOne = async () => ({
+    userId: 'u1',
+    localId: 'acc-race',
+    name: 'Bank',
+    balance: 500,
+    balanceMode: 'snapshot',
+    revision: 7,
+    isDeleted: false,
+  });
+  // A concurrent writer bumped the revision between the read and the guarded
+  // write, so the revision-guarded update matches nothing and returns null.
+  Account.findOneAndUpdate = async () => null;
+
+  try {
+    let body = null;
+    await accountController.syncAccounts(
+      {
+        user: { _id: 'u1' },
+        headers: {},
+        body: {
+          records: [{ localId: 'acc-race', name: 'Bank', type: 'bank', balance: 500, expectedRevision: 7 }],
+        },
+      },
+      { status: () => ({ json: () => {} }), json: (b) => { body = b; } }
+    );
+
+    assert.deepEqual(body.synced, [], 'a write that lost the revision race must never be reported as synced');
+    assert.equal(body.failed, 1, 'the lost race is reported accurately as a failure');
+    assert.equal(
+      body.conflicts.length,
+      0,
+      'a transient revision race leaves the write queued for retry — it is not surfaced as a durable conflict'
+    );
+  } finally {
+    Account.findOne = origFindOne;
+    Account.findOneAndUpdate = origFindOneAndUpdate;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // F2 — parked transactions must not look applied on other devices (/sync/pull)
 // ---------------------------------------------------------------------------

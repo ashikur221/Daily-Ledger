@@ -10,6 +10,7 @@ const { default: db, getScopedRecords } = await import('../src/db/localDb.js');
 const {
   flushSyncQueue,
   restoreConflict,
+  retryNeedsAttention,
   setActiveUserId,
   getActiveUserId,
 } = await import('../src/services/syncService.js');
@@ -336,4 +337,138 @@ test('cold start binds identity from persisted state and isolates reads; a lone 
   assert.deepEqual(visibleA.map((r) => r.localId), ['tx-a'], 'offline sign-in binds only its own user');
 
   localStorage.clear();
+});
+
+// ---------------------------------------------------------------------------
+// 7. M1 — a parked/refused write is never represented as `synced: true`
+// ---------------------------------------------------------------------------
+
+test('M1: a server-parked write converges to the server copy but is never marked synced (runtime)', async () => {
+  await db.delete();
+  await db.open();
+  setActiveUserId('user-a');
+
+  await db.table('transactions').put({
+    localId: 'tx-m1', userId: 'user-a', amount: 42, revision: 1, baseRevision: 1, synced: false, isDeleted: 0,
+  });
+  await db.table('syncQueue').add({
+    userId: 'user-a', entity: 'transactions', localId: 'tx-m1', operation: 'upsert', retries: 0, createdAt: new Date(),
+  });
+
+  // The server durably stored the write but deliberately did NOT apply it.
+  setHttpHandler(async () => ({
+    synced: [],
+    failed: 0,
+    conflicts: [],
+    pendingReview: [{
+      localId: 'tx-m1',
+      code: 'PENDING_LEDGER_REVIEW',
+      serverRevision: 3,
+      serverRecord: {
+        localId: 'tx-m1', userId: 'user-a', amount: 42, revision: 3,
+        ledgerStatus: 'pre_cutover_pending_review', isDeleted: 0,
+      },
+    }],
+  }));
+
+  try {
+    const res = await flushSyncQueue();
+    assert.equal(res.synced, 0, 'a parked write is never counted as synced');
+    assert.equal(res.pendingReview, 1);
+
+    // M1: the live record is converged to the server copy but stays unsynced.
+    const live = await db.table('transactions').get('tx-m1');
+    assert.equal(live.synced, false, 'a parked write must never be represented as synced');
+    assert.equal(live.ledgerStatus, 'pre_cutover_pending_review');
+    assert.equal(live.baseRevision, 3);
+    assert.equal(live.amount, 42);
+
+    // Durable + recoverable: the parked write is a conflict row, not a silent drop.
+    const conflicts = await db.table('syncConflicts').where('userId').equals('user-a').toArray();
+    assert.equal(conflicts.length, 1);
+    assert.equal(conflicts[0].code, 'PENDING_LEDGER_REVIEW');
+
+    // De-queued only after the durable conflict, and not re-retried this pass.
+    assert.equal(
+      await db.table('syncQueue').where({ userId: 'user-a', entity: 'transactions', localId: 'tx-m1' }).count(),
+      0
+    );
+  } finally {
+    clearHttpHandler();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. L4 — bounded retry/backoff, durable `needsAttention`, and safe recovery
+// ---------------------------------------------------------------------------
+
+test('L4: a failed flush applies backoff, retains the write, caps retries and durably flags needsAttention (runtime)', async () => {
+  await db.delete();
+  await db.open();
+  setActiveUserId('user-a');
+
+  await db.table('transactions').put({
+    localId: 'tx-l4', userId: 'user-a', amount: 5, revision: 1, baseRevision: 1, synced: false, isDeleted: 0,
+  });
+  await db.table('syncQueue').add({
+    userId: 'user-a', entity: 'transactions', localId: 'tx-l4', operation: 'upsert', retries: 0, createdAt: new Date(),
+  });
+
+  // A retryable server failure (503 READ_ONLY / network).
+  setHttpHandler(async () => {
+    const err = new Error('service unavailable');
+    err.response = { status: 503 };
+    throw err;
+  });
+
+  try {
+    const first = await flushSyncQueue();
+    assert.equal(first.failed, 1);
+
+    let row = await db.table('syncQueue')
+      .where({ userId: 'user-a', entity: 'transactions', localId: 'tx-l4' }).first();
+    assert.equal(row.retries, 1, 'the write is retained and its retry count increments');
+    assert.ok(row.nextAttemptAt > Date.now(), 'a backoff window is set for the next attempt');
+    assert.ok(!row.needsAttention, 'not yet exhausted');
+
+    // Backoff honoured: an immediate re-flush must not retry the same write.
+    const second = await flushSyncQueue();
+    assert.equal(second.failed, 0, 'the write is skipped while inside its backoff window');
+    row = await db.table('syncQueue')
+      .where({ userId: 'user-a', entity: 'transactions', localId: 'tx-l4' }).first();
+    assert.equal(row.retries, 1, 'a skipped (backoff) write does not advance its retry count');
+
+    // Drain the backoff and retry until exhaustion (MAX_SYNC_RETRIES = 5).
+    for (let i = 0; i < 10 && !row.needsAttention; i++) {
+      await db.table('syncQueue').update(row.id, { nextAttemptAt: 0 });
+      await flushSyncQueue();
+      row = await db.table('syncQueue')
+        .where({ userId: 'user-a', entity: 'transactions', localId: 'tx-l4' }).first();
+    }
+
+    assert.equal(row.needsAttention, true, 'after exhaustion the write is durably flagged needsAttention');
+    assert.equal(row.retries, 5, 'retries are bounded, never unbounded');
+    assert.equal(await db.table('syncQueue').count(), 1, 'the financial write is never deleted');
+
+    // An exhausted write is excluded from automatic flushing until recovered.
+    const third = await flushSyncQueue();
+    assert.equal(third.failed, 0);
+    assert.equal(third.needsAttention, 0);
+
+    // Safe recovery: resetting lets the write retry, which then succeeds.
+    const { reset } = await retryNeedsAttention();
+    assert.equal(reset, 1, 'the exhausted write is exposed for recovery');
+    setHttpHandler(async () => ({
+      synced: ['tx-l4'],
+      syncedItems: [{ localId: 'tx-l4', revision: 2 }],
+      failed: 0,
+      conflicts: [],
+      pendingReview: [],
+    }));
+    const recovered = await flushSyncQueue();
+    assert.equal(recovered.synced, 1, 'the recovered write syncs');
+    assert.equal(await db.table('syncQueue').count(), 0, 'an applied write leaves the queue');
+  } finally {
+    clearHttpHandler();
+  }
 });

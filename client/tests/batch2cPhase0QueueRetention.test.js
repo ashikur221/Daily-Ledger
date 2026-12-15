@@ -42,10 +42,13 @@ const extractBlock = (src, startIdx) => {
  * flag, a `pendingReview` reply with no durable sink, or an unrecognised 4xx /
  * 503 — must leave the queue row intact so the write is retried and never lost.
  *
- * No IndexedDB/Dexie runtime harness exists (the module graph uses Vite's
- * `import.meta.env` and axios, so `flushSyncQueue` cannot be executed under bare
- * `node --test`). These tests assert the retention wiring as source contracts,
- * matching the convention of the sibling batch2b* clients tests.
+ * These remain source-contract assertions (complementary to the runtime
+ * coverage): the execute-under-`node --test` Dexie/IndexedDB harness now lives
+ * in `client/tests/harness/setup.mjs` and is exercised by
+ * `client/tests/dbRuntime.test.js`, which runs the real `flushSyncQueue` retry /
+ * conflict paths against `fake-indexeddb`. This file keeps the cheap structural
+ * guards (de-queue sites, defensive response parsing) that the sibling batch2b*
+ * clients tests also use.
  */
 
 // ---------------------------------------------------------------------------
@@ -119,8 +122,14 @@ test('retention: every rejection persists a conflict row before the queue row is
 // Errors (503 READ_ONLY / network / unrecognised 4xx) keep the write queued
 // ---------------------------------------------------------------------------
 
-test('retention: a failed flush increments retries and never deletes the queue row', () => {
-  assert.match(SYNC_SRC, /db\.syncQueue\.update\(item\.id, \{ retries: \(item\.retries \|\| 0\) \+ 1 \}\)/);
+test('retention: a failed flush applies bounded retry and never deletes the queue row', () => {
+  // Retry state is bounded by `nextRetryState`: after MAX_SYNC_RETRIES the row is
+  // durably flagged `needsAttention` (never evicted, so no financial write is
+  // lost), and the retry count is no longer an uncapped `+1`.
+  assert.match(SYNC_SRC, /const nextRetryState = \(item\) => \{/);
+  assert.match(SYNC_SRC, /if \(retries >= MAX_SYNC_RETRIES\) \{[\s\S]{0,80}?needsAttention: true/);
+  assert.match(SYNC_SRC, /db\.syncQueue\.update\(item\.id, patch\)/);
+  assert.doesNotMatch(SYNC_SRC, /retries: \(item\.retries \|\| 0\) \+ 1/);
   // The error branch must not evict the failed writes.
   assert.doesNotMatch(SYNC_SRC, /catch \(err\) \{[\s\S]{0,320}?\.delete\(\)/);
 });

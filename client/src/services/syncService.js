@@ -3,8 +3,30 @@ import api from './api';
 
 const LAST_SYNC_KEY = 'daily_ledger_last_sync_time';
 
+// Batch 2 — bounded retry policy for the offline write queue. A write that
+// cannot be applied is retried with exponential backoff up to MAX_SYNC_RETRIES
+// attempts; after that it is durably flagged `needsAttention` (the queue row is
+// NEVER deleted) so it stops auto-retrying but stays recoverable.
+const MAX_SYNC_RETRIES = 5;
+const RETRY_BASE_DELAY_MS = 1000;
+const RETRY_MAX_DELAY_MS = 60000;
+
 let _activeUserId = null;
 let _syncEpoch = 0;
+
+/**
+ * Compute the next retry state for a queue row (the patch to persist). Bounded:
+ * after MAX_SYNC_RETRIES the row is flagged `needsAttention` and left in place —
+ * a financial write is never dropped, only parked until the user retries it.
+ */
+const nextRetryState = (item) => {
+  const retries = (item.retries || 0) + 1;
+  if (retries >= MAX_SYNC_RETRIES) {
+    return { retries, needsAttention: true, nextAttemptAt: null };
+  }
+  const delay = Math.min(RETRY_BASE_DELAY_MS * 2 ** (retries - 1), RETRY_MAX_DELAY_MS);
+  return { retries, needsAttention: false, nextAttemptAt: Date.now() + delay };
+};
 
 export const setActiveUserId = (userId) => {
   const next = userId ? String(userId) : null;
@@ -78,11 +100,16 @@ const persistServerRejection = async ({ entity, conflict, myUserId }) => {
   // Guard against a missing server record: only converge when an
   // authoritative copy exists. A missing server record must never
   // overwrite or drop the preserved local edit.
+  //
+  // M1: this write was REFUSED or PARKED — it was never applied. Converging the
+  // local copy to the authoritative server record must therefore keep it
+  // `synced: false`; a parked/refused write must never be represented as
+  // `synced: true`, which any `synced`-keyed consumer would misread as applied.
   if (conflict.serverRecord) {
     await db[entity].put({
       ...conflict.serverRecord,
       userId: myUserId,
-      synced: true,
+      synced: false,
       baseRevision: conflict.serverRecord.revision ?? conflict.serverRevision ?? 1,
     });
   } else {
@@ -103,12 +130,21 @@ const persistServerRejection = async ({ entity, conflict, myUserId }) => {
 export const flushSyncQueue = async () => {
   const myUserId = getActiveUserId();
   const myEpoch = getSyncEpoch();
-  if (!myUserId) return { synced: 0, failed: 0 };
+  if (!myUserId) return { synced: 0, failed: 0, conflicts: 0, pendingReview: 0, needsAttention: 0 };
 
   const pending = await db.syncQueue.where('userId').equals(myUserId).toArray();
-  if (pending.length === 0) return { synced: 0, failed: 0 };
 
-  const byEntity = pending.reduce((acc, item) => {
+  // Batch 2 (L4): a write already flagged `needsAttention`, or still inside its
+  // backoff window, is NOT eligible this pass. It stays durably queued as the
+  // `failed/needsAttention` outcome (retried automatically once the backoff
+  // elapses, or explicitly via `retryNeedsAttention`) — never deleted here.
+  const now = Date.now();
+  const due = pending.filter(
+    (item) => !item.needsAttention && (!item.nextAttemptAt || item.nextAttemptAt <= now)
+  );
+  if (due.length === 0) return { synced: 0, failed: 0, conflicts: 0, pendingReview: 0, needsAttention: 0 };
+
+  const byEntity = due.reduce((acc, item) => {
     if (!acc[item.entity]) acc[item.entity] = [];
     acc[item.entity].push(item);
     return acc;
@@ -116,6 +152,9 @@ export const flushSyncQueue = async () => {
 
   let totalSynced = 0;
   let totalFailed = 0;
+  let totalConflicts = 0;
+  let totalPendingReview = 0;
+  let totalNeedsAttention = 0;
 
   for (const [entity, items] of Object.entries(byEntity)) {
     if (myEpoch !== getSyncEpoch() || myUserId !== getActiveUserId()) {
@@ -206,20 +245,42 @@ export const flushSyncQueue = async () => {
 
       totalSynced += (data.synced || []).length;
       totalFailed += data.failed || 0;
+      totalConflicts += conflicts.length;
+      totalPendingReview += pendingReview.length;
+
+      // Batch 2 (L2/L4): a write the server neither applied nor durably rejected
+      // (e.g. an account concurrent-revision race) is left queued. Apply the
+      // bounded retry/backoff so it can never retry forever; after exhaustion it
+      // becomes a durable `needsAttention` write rather than being discarded.
+      for (const item of items) {
+        const stillQueued = await db.syncQueue.get(item.id);
+        if (!stillQueued) continue; // applied or durably rejected -> resolved
+        const patch = nextRetryState(stillQueued);
+        if (patch.needsAttention) totalNeedsAttention += 1;
+        await db.syncQueue.update(item.id, patch);
+      }
     } catch (err) {
       if (myEpoch !== getSyncEpoch() || myUserId !== getActiveUserId()) {
         return { synced: totalSynced, failed: totalFailed, aborted: true };
       }
-      await Promise.all(
-        items.map((item) =>
-          db.syncQueue.update(item.id, { retries: (item.retries || 0) + 1 })
-        )
-      );
+      // Batch 2 (L4): bounded retry. The queue row is updated (never deleted);
+      // after exhaustion it is durably flagged `needsAttention`.
+      for (const item of items) {
+        const patch = nextRetryState(item);
+        if (patch.needsAttention) totalNeedsAttention += 1;
+        await db.syncQueue.update(item.id, patch);
+      }
       totalFailed += items.length;
     }
   }
 
-  return { synced: totalSynced, failed: totalFailed };
+  return {
+    synced: totalSynced,
+    failed: totalFailed,
+    conflicts: totalConflicts,
+    pendingReview: totalPendingReview,
+    needsAttention: totalNeedsAttention,
+  };
 };
 
 /**
@@ -327,6 +388,9 @@ export const syncTwoWay = async (forceFull = false) => {
     synced: pushRes.synced,
     pulled: pullRes.pulled,
     failed: pushRes.failed,
+    conflicts: pushRes.conflicts ?? 0,
+    pendingReview: pushRes.pendingReview ?? 0,
+    needsAttention: pushRes.needsAttention ?? 0,
   };
 };
 
@@ -360,6 +424,28 @@ export const getPendingCount = async () => {
   const myUserId = getActiveUserId();
   if (!myUserId) return 0;
   return db.syncQueue.where('userId').equals(myUserId).count();
+};
+
+/**
+ * Batch 2 (L4): safe recovery for writes that exhausted their bounded retries
+ * and were durably flagged `needsAttention`. Resets their retry state so the
+ * next flush tries again; the queue row is never deleted, so nothing is lost if
+ * the write fails again. Scoped strictly to the active user.
+ */
+export const retryNeedsAttention = async () => {
+  const myUserId = getActiveUserId();
+  if (!myUserId) return { reset: 0 };
+  const rows = await db.syncQueue
+    .where('userId')
+    .equals(myUserId)
+    .filter((item) => item.needsAttention === true)
+    .toArray();
+  await Promise.all(
+    rows.map((item) =>
+      db.syncQueue.update(item.id, { retries: 0, needsAttention: false, nextAttemptAt: null })
+    )
+  );
+  return { reset: rows.length };
 };
 
 /**

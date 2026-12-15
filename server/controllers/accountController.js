@@ -209,9 +209,13 @@ const syncAccounts = async (req, res) => {
               { upsert: true, new: true, setDefaultsOnInsert: true }
             );
 
-        // Concurrent revision change: leave the write queued for a later retry
-        // rather than reporting it as applied or losing it.
-        if (!account) return null;
+        // Concurrent revision change on the revision-guarded write: the change
+        // lost the optimistic race and was NOT applied. Classify it as a
+        // revision failure (never `synced`) so `failed` reports it accurately and
+        // the record is not silently ack'd. It is deliberately NOT surfaced as a
+        // durable conflict: the client keeps the write queued and retries it
+        // (bounded, with backoff) against a fresh revision — no edit is lost.
+        if (!account) throw new Error('REVISION_CONFLICT');
 
         if (balanceRefused) {
           const code = protocolVersion < 2 ? 'PROTOCOL_UPGRADE_REQUIRED' : 'BALANCE_NOT_CLIENT_AUTHORITATIVE';
