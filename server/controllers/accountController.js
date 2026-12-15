@@ -3,11 +3,24 @@ const LegacySnapshotWrite = require('../models/LegacySnapshotWrite');
 const { parseProtocolVersion } = require('../middleware/ledgerWriteMode');
 
 /**
- * Batch 2C Phase 0 — durably record a refused legacy account snapshot.
+ * Batch 2C Phase 0 / Batch 3 — durably record a REFUSED balance snapshot.
+ *
+ * A client-supplied balance is only client-authoritative for a `snapshot`
+ * account. When a client tries to rewrite the balance of a `ledger_derived` or
+ * `quarantined` account, the write is refused. The refused payload is retained
+ * here so the value survives on the server too (not only in the pushing device's
+ * local `syncConflicts` row) and can be reconciled manually.
+ *
+ * Covers BOTH protocol versions (Batch 3 / L1 — a v2 refusal previously had no
+ * server-side record at all):
+ *   - v1 → reason `PROTOCOL_UPGRADE_REQUIRED`
+ *   - v2 → reason `BALANCE_NOT_CLIENT_AUTHORITATIVE`
+ * One row per (userId, localId) so repeated retries update in place.
+ *
  * Never throws: persistence failure must not turn the refusal into an
  * acknowledgement, and the client keeps its own copy in syncConflicts.
  */
-const persistRejectedLegacySnapshot = async ({ userId, localId, record, deviceId, protocolVersion, serverAccount }) => {
+const persistRefusedBalanceSnapshot = async ({ userId, localId, record, deviceId, protocolVersion, reason, serverAccount }) => {
   try {
     await LegacySnapshotWrite.findOneAndUpdate(
       { userId, localId },
@@ -15,7 +28,7 @@ const persistRejectedLegacySnapshot = async ({ userId, localId, record, deviceId
         $set: {
           deviceId: deviceId || null,
           protocolVersion,
-          reason: 'PROTOCOL_UPGRADE_REQUIRED',
+          reason,
           serverBalanceMode: serverAccount?.balanceMode || null,
           serverRevision: serverAccount?.revision ?? null,
           payload: record,
@@ -26,7 +39,7 @@ const persistRejectedLegacySnapshot = async ({ userId, localId, record, deviceId
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
   } catch (err) {
-    console.error('Failed to persist rejected legacy snapshot:', err);
+    console.error('Failed to persist refused balance snapshot:', err);
   }
 };
 
@@ -95,8 +108,32 @@ const updateAccount = async (req, res) => {
       });
     }
 
-    // Never allow client snapshots to overwrite ledger-controlled or quarantined balances
-    if (existing.balanceMode === 'ledger_derived' || existing.balanceMode === 'quarantined') {
+    // Batch 3 / L3 — balance authority on the direct write path. A client
+    // balance is client-authoritative only for a snapshot account. For a
+    // ledger_derived/quarantined account a *differing* balance is refused with a
+    // durable server-side record and a conflict response — never silently
+    // dropped and acknowledged as applied. An absent or equal value is simply
+    // stripped (nothing to refuse).
+    const nonSnapshot = existing.balanceMode === 'ledger_derived' || existing.balanceMode === 'quarantined';
+    if (nonSnapshot) {
+      const balanceProvided = updates.balance !== undefined && updates.balance !== null && updates.balance !== '';
+      if (balanceProvided && Number(updates.balance) !== Number(existing.balance)) {
+        await persistRefusedBalanceSnapshot({
+          userId: req.user._id,
+          localId,
+          record: req.body,
+          deviceId: req?.headers?.['x-device-id'] || null,
+          protocolVersion: parseProtocolVersion(req),
+          reason: 'BALANCE_NOT_CLIENT_AUTHORITATIVE',
+          serverAccount: existing,
+        });
+        return res.status(409).json({
+          code: 'BALANCE_NOT_CLIENT_AUTHORITATIVE',
+          message: 'Account balance is not client-authoritative',
+          serverRecord: existing,
+          serverRevision: existing.revision,
+        });
+      }
       delete updates.balance;
     }
 
@@ -227,16 +264,19 @@ const syncAccounts = async (req, res) => {
             serverRevision: account.revision,
             serverRecord: account,
           });
-          if (protocolVersion < 2) {
-            await persistRejectedLegacySnapshot({
-              userId: req.user._id,
-              localId,
-              record: rec,
-              deviceId,
-              protocolVersion,
-              serverAccount: account,
-            });
-          }
+          // L1: durably park the refused snapshot for BOTH protocol versions. A
+          // v1 refusal was already parked; a v2 refusal previously had no
+          // server-side record, so losing the pushing device lost the refused
+          // value and left it recoverable only from that device's syncConflicts.
+          await persistRefusedBalanceSnapshot({
+            userId: req.user._id,
+            localId,
+            record: rec,
+            deviceId,
+            protocolVersion,
+            reason: code,
+            serverAccount: account,
+          });
           throw new Error(code);
         }
 

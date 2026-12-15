@@ -1,17 +1,22 @@
 const mongoose = require('mongoose');
 
 /**
- * Batch 2C Phase 0 — durable record of a REFUSED legacy account snapshot.
+ * Batch 2C Phase 0 / Batch 3 — durable record of a REFUSED balance snapshot.
  *
- * When a protocol < 2 client tries to rewrite the `balance` of an account whose
- * balance is no longer client-authoritative (balanceMode !== 'snapshot'), the
- * write is refused. Previously the balance was dropped while the record was
- * still reported as synced — a silent, unrecoverable loss.
+ * When a client tries to rewrite the `balance` of an account whose balance is no
+ * longer client-authoritative (balanceMode !== 'snapshot'), the write is refused.
+ * Previously the balance was dropped while the record was still reported as
+ * synced — a silent, unrecoverable loss.
  *
- * The rejected payload is retained here so the value survives on the server
- * too (not only in the client's local conflict row) and can be reconciled
- * manually. One row per (userId, localId) so repeated retries of the same
- * record update in place instead of growing without bound.
+ * The rejected payload is retained here so the value survives on the server too
+ * (not only in the pushing device's local `syncConflicts` row) and can be
+ * reconciled manually. One row per (userId, localId) so repeated retries of the
+ * same record update in place instead of growing without bound.
+ *
+ * Both protocol versions are parked here (Batch 3 / L1). The `reason` field
+ * distinguishes them: `PROTOCOL_UPGRADE_REQUIRED` (v1) and
+ * `BALANCE_NOT_CLIENT_AUTHORITATIVE` (v2). The model/collection name is kept for
+ * backward compatibility (renaming it would create a new collection).
  */
 const legacySnapshotWriteSchema = new mongoose.Schema(
   {

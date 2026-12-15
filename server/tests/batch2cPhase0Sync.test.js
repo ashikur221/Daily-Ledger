@@ -370,7 +370,7 @@ test('F4: a v2 snapshot balance against a non-snapshot account is refused (runti
     captured = upd;
     return { userId: 'u1', localId: 'acc-led-2', revision: 6, balance: 1000, balanceMode: 'ledger_derived' };
   };
-  LegacySnapshotWrite.findOneAndUpdate = async () => { persisted.push(1); return {}; };
+  LegacySnapshotWrite.findOneAndUpdate = async (q, upd, opts) => { persisted.push({ q, upd, opts }); return {}; };
 
   try {
     let body = null;
@@ -393,7 +393,16 @@ test('F4: a v2 snapshot balance against a non-snapshot account is refused (runti
     // Safe metadata is applied; the refused balance is not written on a v2 path either.
     assert.equal(captured.$set.name, 'Renamed Bank');
     assert.equal(captured.$set.balance, undefined, 'a non-snapshot balance is never written');
-    assert.equal(persisted.length, 0, 'v2 refusals are not legacy-snapshot records');
+
+    // L1: a v2 refusal is now durably parked server-side too (previously v2 had
+    // no server-side record — only the pushing device's local syncConflicts).
+    assert.equal(persisted.length, 1, 'a v2 refusal must be durably parked server-side');
+    assert.equal(persisted[0].q.localId, 'acc-led-2');
+    assert.equal(persisted[0].upd.$set.reason, 'BALANCE_NOT_CLIENT_AUTHORITATIVE');
+    assert.equal(persisted[0].upd.$set.protocolVersion, 2);
+    assert.equal(persisted[0].upd.$set.payload.balance, 999999);
+    assert.equal(persisted[0].upd.$set.state, 'pending_review');
+    assert.equal(persisted[0].opts.upsert, true);
   } finally {
     Account.findOne = origFindOne;
     Account.findOneAndUpdate = origFindOneAndUpdate;
@@ -597,6 +606,97 @@ test('L2: a snapshot account upload is unaffected (balance is still written)', a
   } finally {
     Account.findOne = origFindOne;
     Account.findOneAndUpdate = origFindOneAndUpdate;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Batch 3 / L3 — the direct PUT /accounts/:localId path must not silently drop
+// a non-snapshot (ledger_derived/quarantined) balance
+// ---------------------------------------------------------------------------
+
+test('L3: a direct PUT of a differing non-snapshot balance is refused, not silently dropped (runtime)', async () => {
+  const origFindOne = Account.findOne;
+  const origFindOneAndUpdate = Account.findOneAndUpdate;
+  const origUpsert = LegacySnapshotWrite.findOneAndUpdate;
+  const persisted = [];
+  let wrote = false;
+
+  Account.findOne = async () => ({
+    userId: 'u1', localId: 'acc-put-refuse', name: 'Bank', balance: 1000,
+    balanceMode: 'ledger_derived', revision: 3, isDeleted: false,
+  });
+  Account.findOneAndUpdate = async () => { wrote = true; return { userId: 'u1', localId: 'acc-put-refuse', revision: 4 }; };
+  LegacySnapshotWrite.findOneAndUpdate = async (q, upd, opts) => { persisted.push({ q, upd, opts }); return {}; };
+
+  try {
+    let status = 200;
+    let body = null;
+    await accountController.updateAccount(
+      {
+        user: { _id: 'u1' },
+        params: { localId: 'acc-put-refuse' },
+        headers: { 'x-ledger-protocol-version': '2' },
+        body: { name: 'Bank', balance: 999999 },
+      },
+      { status: (s) => { status = s; return { json: (b) => { body = b; } }; }, json: (b) => { body = b; } }
+    );
+
+    assert.equal(status, 409, 'a differing non-snapshot balance must be refused, not ack\'d as 200');
+    assert.equal(body.code, 'BALANCE_NOT_CLIENT_AUTHORITATIVE');
+    assert.equal(body.serverRecord.balance, 1000);
+    assert.equal(wrote, false, 'nothing may be written when the balance is refused');
+    assert.equal(persisted.length, 1, 'the refused snapshot must be durably parked server-side');
+    assert.equal(persisted[0].q.localId, 'acc-put-refuse');
+    assert.equal(persisted[0].upd.$set.payload.balance, 999999);
+    assert.equal(persisted[0].upd.$set.reason, 'BALANCE_NOT_CLIENT_AUTHORITATIVE');
+    assert.equal(persisted[0].upd.$set.state, 'pending_review');
+    assert.equal(persisted[0].opts.upsert, true);
+  } finally {
+    Account.findOne = origFindOne;
+    Account.findOneAndUpdate = origFindOneAndUpdate;
+    LegacySnapshotWrite.findOneAndUpdate = origUpsert;
+  }
+});
+
+test('L3: a direct PUT with an equal non-snapshot balance is applied with the balance stripped (runtime)', async () => {
+  const origFindOne = Account.findOne;
+  const origFindOneAndUpdate = Account.findOneAndUpdate;
+  const origUpsert = LegacySnapshotWrite.findOneAndUpdate;
+  let captured = null;
+  let persisted = 0;
+
+  Account.findOne = async () => ({
+    userId: 'u1', localId: 'acc-put-equal', name: 'Bank', balance: 1000,
+    balanceMode: 'ledger_derived', revision: 3, isDeleted: false,
+  });
+  Account.findOneAndUpdate = async (q, upd) => {
+    captured = upd;
+    return { userId: 'u1', localId: 'acc-put-equal', revision: 4, name: upd.$set.name, balance: 1000 };
+  };
+  LegacySnapshotWrite.findOneAndUpdate = async () => { persisted++; return {}; };
+
+  try {
+    let status = 200;
+    let body = null;
+    await accountController.updateAccount(
+      {
+        user: { _id: 'u1' },
+        params: { localId: 'acc-put-equal' },
+        headers: { 'x-ledger-protocol-version': '2' },
+        body: { name: 'Renamed', balance: 1000 },
+      },
+      { status: (s) => { status = s; return { json: (b) => { body = b; } }; }, json: (b) => { body = b; } }
+    );
+
+    assert.equal(status, 200);
+    assert.equal(body.account.revision, 4);
+    assert.equal(captured.$set.name, 'Renamed');
+    assert.equal(captured.$set.balance, undefined, 'an equal non-snapshot balance is stripped, not written');
+    assert.equal(persisted, 0, 'an equal balance is not a refusal');
+  } finally {
+    Account.findOne = origFindOne;
+    Account.findOneAndUpdate = origFindOneAndUpdate;
+    LegacySnapshotWrite.findOneAndUpdate = origUpsert;
   }
 });
 

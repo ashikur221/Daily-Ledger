@@ -4,6 +4,7 @@ const { applyAtomicTransaction, ConflictError } = require('../services/balanceLe
 const { auditUserBalances } = require('../services/balanceAuditService');
 const accountController = require('../controllers/accountController');
 const Account = require('../models/Account');
+const LegacySnapshotWrite = require('../models/LegacySnapshotWrite');
 
 /**
  * Isolated in-memory Mongoose-compatible store & session harness.
@@ -166,9 +167,11 @@ test('2. Duplicate transaction retry does not double-apply balance', async () =>
   assert.equal(h.state.ledger.length, 1);
 });
 
-test('3 & 5. Stale account revision rejection and legacy snapshot rejection for ledger_derived accounts', async () => {
+test('3 & 5. Stale account revision rejection and balance-authority refusal for ledger_derived accounts', async () => {
   const origFindOne = Account.findOne;
   const origFindOneAndUpdate = Account.findOneAndUpdate;
+  const origUpsert = LegacySnapshotWrite.findOneAndUpdate;
+  const persisted = [];
   try {
     Account.findOne = async () => ({
       _id: 'acc_1', userId: 'u1', localId: 'cash-1', name: 'Cash in Hand',
@@ -179,26 +182,41 @@ test('3 & 5. Stale account revision rejection and legacy snapshot rejection for 
     let statusCode = null;
     let body = null;
     await accountController.updateAccount(
-      { params: { localId: 'cash-1' }, user: { _id: 'u1' }, body: { expectedRevision: 2, name: 'Old' } },
+      { params: { localId: 'cash-1' }, user: { _id: 'u1' }, headers: {}, body: { expectedRevision: 2, name: 'Old' } },
       { status: (c) => { statusCode = c; return { json: (b) => { body = b; } }; }, json: (b) => { body = b; } }
     );
     assert.equal(statusCode, 409);
     assert.equal(body.code, 'REVISION_CONFLICT');
 
-    // Legacy snapshot balance overwrite ignored on ledger_derived account
-    let capturedSet = null;
-    Account.findOneAndUpdate = async (_q, u) => {
-      capturedSet = u.$set;
+    // Batch 3 / L3: a differing non-snapshot balance is REFUSED (409) and durably
+    // parked server-side — no longer silently dropped and ack'd as applied.
+    let wrote = false;
+    Account.findOneAndUpdate = async () => {
+      wrote = true;
       return { localId: 'cash-1', balance: 2865, revision: 4 };
     };
+    LegacySnapshotWrite.findOneAndUpdate = async (q, upd) => { persisted.push({ q, upd }); return {}; };
+
+    statusCode = null;
+    body = null;
     await accountController.updateAccount(
-      { params: { localId: 'cash-1' }, user: { _id: 'u1' }, body: { expectedRevision: 3, balance: 99999, name: 'Cash in Hand' } },
-      { status: () => ({ json: () => {} }), json: () => {} }
+      {
+        params: { localId: 'cash-1' },
+        user: { _id: 'u1' },
+        headers: { 'x-ledger-protocol-version': '2' },
+        body: { expectedRevision: 3, balance: 99999, name: 'Cash in Hand' },
+      },
+      { status: (c) => { statusCode = c; return { json: (b) => { body = b; } }; }, json: (b) => { body = b; } }
     );
-    assert.equal(capturedSet.balance, undefined);
+    assert.equal(statusCode, 409, 'a differing non-snapshot balance must be refused, not silently dropped');
+    assert.equal(body.code, 'BALANCE_NOT_CLIENT_AUTHORITATIVE');
+    assert.equal(wrote, false, 'nothing may be written when the balance is refused');
+    assert.equal(persisted.length, 1, 'the refused snapshot must be durably parked server-side');
+    assert.equal(persisted[0].upd.$set.payload.balance, 99999);
   } finally {
     Account.findOne = origFindOne;
     Account.findOneAndUpdate = origFindOneAndUpdate;
+    LegacySnapshotWrite.findOneAndUpdate = origUpsert;
   }
 });
 
