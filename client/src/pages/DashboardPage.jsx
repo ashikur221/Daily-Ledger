@@ -256,15 +256,24 @@ export default function DashboardPage() {
       // fast first sync.
       if (isOnline && !editingTx) {
         try {
-          const { data } = await api.post('/transactions', newTx);
-          const rev = data?.transaction?.revision;
-          await db.transactions.update(localId, {
-            synced: true,
-            ...(rev !== undefined ? { baseRevision: rev, revision: rev } : {}),
+          const { data } = await api.post('/transactions', newTx, {
+            headers: { 'X-Ledger-Protocol-Version': '2' },
           });
-          await db.syncQueue
-            .where({ userId: getActiveUserId(), entity: 'transactions', localId })
-            .delete();
+          if (data?.pendingReview) {
+            // Phase 0: the server durably parked this write for ledger review and
+            // did NOT apply its balance effect. Keep it queued so the durable
+            // conflict surface reports it — never silently de-queue it.
+            await refreshPendingCount();
+          } else {
+            const rev = data?.transaction?.revision;
+            await db.transactions.update(localId, {
+              synced: true,
+              ...(rev !== undefined ? { baseRevision: rev, revision: rev } : {}),
+            });
+            await db.syncQueue
+              .where({ userId: getActiveUserId(), entity: 'transactions', localId })
+              .delete();
+          }
         } catch {}
       }
 

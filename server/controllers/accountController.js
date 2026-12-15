@@ -1,5 +1,34 @@
 const Account = require('../models/Account');
+const LegacySnapshotWrite = require('../models/LegacySnapshotWrite');
 const { parseProtocolVersion } = require('../middleware/ledgerWriteMode');
+
+/**
+ * Batch 2C Phase 0 — durably record a refused legacy account snapshot.
+ * Never throws: persistence failure must not turn the refusal into an
+ * acknowledgement, and the client keeps its own copy in syncConflicts.
+ */
+const persistRejectedLegacySnapshot = async ({ userId, localId, record, deviceId, protocolVersion, serverAccount }) => {
+  try {
+    await LegacySnapshotWrite.findOneAndUpdate(
+      { userId, localId },
+      {
+        $set: {
+          deviceId: deviceId || null,
+          protocolVersion,
+          reason: 'PROTOCOL_UPGRADE_REQUIRED',
+          serverBalanceMode: serverAccount?.balanceMode || null,
+          serverRevision: serverAccount?.revision ?? null,
+          payload: record,
+          state: 'pending_review',
+          receivedAt: new Date(),
+        },
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+  } catch (err) {
+    console.error('Failed to persist rejected legacy snapshot:', err);
+  }
+};
 
 const getAccounts = async (req, res) => {
   try {
@@ -113,6 +142,7 @@ const syncAccounts = async (req, res) => {
     if (!Array.isArray(records)) return res.status(400).json({ message: 'records array required' });
 
     const protocolVersion = parseProtocolVersion(req);
+    const deviceId = req.headers['x-device-id'] || req.body?.deviceId || null;
     let upgradeRequired = false;
     const conflicts = [];
     const results = await Promise.allSettled(
@@ -124,6 +154,7 @@ const syncAccounts = async (req, res) => {
         } = rec;
 
         const existing = await Account.findOne({ userId: req.user._id, localId });
+
         if (existing) {
           if (protocolVersion >= 2 && (expectedRevision === undefined || expectedRevision === null)) {
             conflicts.push({ localId, code: 'REVISION_CONFLICT', serverRevision: existing.revision, serverRecord: existing });
@@ -134,6 +165,18 @@ const syncAccounts = async (req, res) => {
             throw new Error('REVISION_CONFLICT');
           }
         }
+
+        // Phase 0 — balance authority. A client-supplied balance is only applied
+        // for a new account or a snapshot account. For a ledger_derived or
+        // quarantined account the server balance is authoritative: the client's
+        // value is never written, and — crucially — a *differing* value is no
+        // longer dropped while the record is still acknowledged as synced. Safe
+        // metadata (name/type/notes/...) is still applied so a legitimate edit is
+        // never lost; the refused balance is surfaced as a durable conflict.
+        const balanceProvided = balance !== undefined && balance !== null && balance !== '';
+        const nonSnapshot = Boolean(existing) && existing.balanceMode !== 'snapshot';
+        const balanceRefused =
+          nonSnapshot && balanceProvided && Number(balance) !== Number(existing.balance);
 
         const setFields = {
           name,
@@ -148,33 +191,70 @@ const syncAccounts = async (req, res) => {
           clientUpdatedAt,
           isDeleted: isDeleted || false,
         };
-
-        // Never overwrite balance for ledger_derived or quarantined accounts
-        if (!existing || existing.balanceMode === 'snapshot') {
+        if (!nonSnapshot) {
           setFields.balance = Number(balance) || 0;
-        } else if (protocolVersion < 2) {
-          upgradeRequired = true;
         }
 
-        if (!existing) {
-          return Account.findOneAndUpdate(
-            { userId: req.user._id, localId },
-            { $set: setFields },
-            { upsert: true, new: true, setDefaultsOnInsert: true }
-          );
+        // Apply the safe metadata first so a refused balance never discards the
+        // rest of the user's edit.
+        const account = existing
+          ? await Account.findOneAndUpdate(
+              { userId: req.user._id, localId, revision: existing.revision },
+              { $set: setFields, $inc: { revision: 1 } },
+              { new: true }
+            )
+          : await Account.findOneAndUpdate(
+              { userId: req.user._id, localId },
+              { $set: setFields },
+              { upsert: true, new: true, setDefaultsOnInsert: true }
+            );
+
+        // Concurrent revision change: leave the write queued for a later retry
+        // rather than reporting it as applied or losing it.
+        if (!account) return null;
+
+        if (balanceRefused) {
+          const code = protocolVersion < 2 ? 'PROTOCOL_UPGRADE_REQUIRED' : 'BALANCE_NOT_CLIENT_AUTHORITATIVE';
+          if (protocolVersion < 2) upgradeRequired = true;
+          conflicts.push({
+            localId,
+            code,
+            minProtocolVersion: 2,
+            serverRevision: account.revision,
+            serverRecord: account,
+          });
+          if (protocolVersion < 2) {
+            await persistRejectedLegacySnapshot({
+              userId: req.user._id,
+              localId,
+              record: rec,
+              deviceId,
+              protocolVersion,
+              serverAccount: account,
+            });
+          }
+          throw new Error(code);
         }
 
-        return Account.findOneAndUpdate(
-          { userId: req.user._id, localId, revision: existing.revision },
-          { $set: setFields, $inc: { revision: 1 } },
-          { new: true }
-        );
+        return account;
       })
     );
 
     const fulfilled = results.filter((r) => r.status === 'fulfilled' && r.value).map((r) => r.value);
-    const synced = fulfilled.map((acc) => acc.localId);
-    const syncedItems = fulfilled.map((acc) => ({
+
+    // F6: one record can only produce one conflict. Deduplicate by localId
+    // (last write wins) so a duplicated record cannot be double-reported.
+    const conflictsByLocalId = new Map();
+    for (const c of conflicts) {
+      if (!c || c.localId === undefined || c.localId === null) continue;
+      conflictsByLocalId.set(c.localId, c);
+    }
+    const uniqueConflicts = [...conflictsByLocalId.values()];
+    const conflictIds = new Set(uniqueConflicts.map((c) => c.localId));
+
+    const appliedRecords = fulfilled.filter((acc) => !conflictIds.has(acc.localId));
+    const synced = appliedRecords.map((acc) => acc.localId);
+    const syncedItems = appliedRecords.map((acc) => ({
       localId: acc.localId,
       revision: acc.revision,
       deduplicated: false,
@@ -184,7 +264,7 @@ const syncAccounts = async (req, res) => {
       synced,
       syncedItems,
       failed: results.filter((r) => r.status === 'rejected').length,
-      conflicts,
+      conflicts: uniqueConflicts,
       ...(upgradeRequired ? { upgradeRequired: true, minProtocolVersion: 2 } : {}),
     });
   } catch (err) {

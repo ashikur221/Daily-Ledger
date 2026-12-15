@@ -34,6 +34,70 @@ export const clearLocalUserData = async () => {
 };
 
 /**
+ * Batch 2C Phase 0: persist a server-reported rejection and only then de-queue
+ * the local write. A rejection is one of:
+ *   - a conflict (`REVISION_CONFLICT`, `TOMBSTONE_FINAL`, ...),
+ *   - a refused legacy snapshot (`PROTOCOL_UPGRADE_REQUIRED`),
+ *   - a write the server durably stored but did not apply
+ *     (`PENDING_LEDGER_REVIEW` — parked for ledger review).
+ * The rejected local version is always retained in `syncConflicts`, so the
+ * record is recoverable and nothing is silently discarded. The queue row is
+ * deleted LAST: if this throws, the write stays queued and retryable.
+ */
+const persistServerRejection = async ({ entity, conflict, myUserId }) => {
+  const localRecord = await db[entity].get(conflict.localId);
+
+  // Dedupe: a rejection that recurs across retries updates its single row
+  // instead of piling up duplicates. The first captured local snapshot is
+  // never replaced by null, so the original rejected edit is always kept.
+  const existingConflict = await db.syncConflicts
+    .where({ userId: myUserId, entity, localId: conflict.localId })
+    .first();
+
+  const conflictRow = {
+    userId: myUserId,
+    entity,
+    localId: conflict.localId,
+    code: conflict.code || 'REVISION_CONFLICT',
+    serverRevision: conflict.serverRevision ?? null,
+    serverRecord: conflict.serverRecord || null,
+    localRecord: localRecord || existingConflict?.localRecord || null,
+    resolution: conflict.serverRecord ? 'server_wins' : 'pending',
+    createdAt: new Date(),
+  };
+
+  // Persist the conflict FIRST so the rejected local version is durable
+  // before the live record is touched. If this throws, the queue row is
+  // left intact and the write stays retryable — nothing is lost.
+  if (existingConflict) {
+    await db.syncConflicts.update(existingConflict.id, conflictRow);
+  } else {
+    await db.syncConflicts.add(conflictRow);
+  }
+
+  // Guard against a missing server record: only converge when an
+  // authoritative copy exists. A missing server record must never
+  // overwrite or drop the preserved local edit.
+  if (conflict.serverRecord) {
+    await db[entity].put({
+      ...conflict.serverRecord,
+      userId: myUserId,
+      synced: true,
+      baseRevision: conflict.serverRecord.revision ?? conflict.serverRevision ?? 1,
+    });
+  } else {
+    console.warn('Sync conflict without a server record; local edit preserved for review:', conflict.localId);
+  }
+
+  // De-queue only AFTER the conflict (and its local snapshot) is safely
+  // persisted. This stops the infinite retry loop while keeping the record
+  // recoverable from syncConflicts.
+  await db.syncQueue
+    .where({ userId: myUserId, entity, localId: conflict.localId })
+    .delete();
+};
+
+/**
  * 1. PUSH: Flush local changes to the server
  */
 export const flushSyncQueue = async () => {
@@ -98,74 +162,45 @@ export const flushSyncQueue = async () => {
         })
       );
 
-      // C4: persist and resolve server-reported conflicts. Without this the
-      // rejected records stayed in the syncQueue and were retried forever. The
-      // server is authoritative, so the local copy is converged to the server
-      // record (server-wins) while the rejected local version is retained in
-      // syncConflicts for later review — nothing is silently discarded.
+      // C4 + Phase 0: persist and resolve server-reported rejections. Without
+      // this the rejected records stayed in the syncQueue and were retried
+      // forever. The server is authoritative, so the local copy is converged to
+      // the server record (server-wins) while the rejected local version is
+      // retained in syncConflicts for later review — nothing is silently
+      // discarded.
       const conflicts = Array.isArray(data.conflicts) ? data.conflicts : [];
-      for (const conflict of conflicts) {
+      // Phase 0: server-parked writes (durable but deliberately not applied).
+      // They must not be reported as synced, but they are durable server-side,
+      // so they are surfaced as recoverable conflicts rather than retried forever.
+      const pendingReview = Array.isArray(data.pendingReview) ? data.pendingReview : [];
+      // Only these two sources may de-queue a write. Any other response shape
+      // (unknown body, `upgradeRequired` without a per-record rejection, an
+      // unrecognised 4xx) leaves the queue row intact.
+      const rejections = [...conflicts, ...pendingReview];
+
+      for (const conflict of rejections) {
         try {
-          const localRecord = await db[entity].get(conflict.localId);
-
-          // Dedupe: a conflict that recurs across retries updates its single row
-          // instead of piling up duplicates. The first captured local snapshot is
-          // never replaced by null, so the original rejected edit is always kept.
-          const existingConflict = await db.syncConflicts
-            .where({ userId: myUserId, entity, localId: conflict.localId })
-            .first();
-
-          const conflictRow = {
-            userId: myUserId,
-            entity,
-            localId: conflict.localId,
-            code: conflict.code || 'REVISION_CONFLICT',
-            serverRevision: conflict.serverRevision ?? null,
-            serverRecord: conflict.serverRecord || null,
-            localRecord: localRecord || existingConflict?.localRecord || null,
-            resolution: conflict.serverRecord ? 'server_wins' : 'pending',
-            createdAt: new Date(),
-          };
-
-          // Persist the conflict FIRST so the rejected local version is durable
-          // before the live record is touched. If this throws, the queue row is
-          // left intact and the write stays retryable — nothing is lost.
-          if (existingConflict) {
-            await db.syncConflicts.update(existingConflict.id, conflictRow);
-          } else {
-            await db.syncConflicts.add(conflictRow);
-          }
-
-          // Guard against a missing server record: only converge when an
-          // authoritative copy exists. A missing server record must never
-          // overwrite or drop the preserved local edit.
-          if (conflict.serverRecord) {
-            await db[entity].put({
-              ...conflict.serverRecord,
-              userId: myUserId,
-              synced: true,
-              baseRevision: conflict.serverRecord.revision ?? conflict.serverRevision ?? 1,
-            });
-          } else {
-            console.warn('Sync conflict without a server record; local edit preserved for review:', conflict.localId);
-          }
-
-          // De-queue only AFTER the conflict (and its local snapshot) is safely
-          // persisted. This stops the infinite retry loop while keeping the record
-          // recoverable from syncConflicts.
-          await db.syncQueue
-            .where({ userId: myUserId, entity, localId: conflict.localId })
-            .delete();
+          await persistServerRejection({ entity, conflict, myUserId });
         } catch (conflictErr) {
-          // A failure applying one conflict must not discard anything: the queue
+          // A failure applying one rejection must not discard anything: the queue
           // row is only removed after persistence succeeded, so on error the write
           // remains queued and the local record is untouched.
           console.error('Failed to persist sync conflict:', conflictErr);
         }
       }
+
       if (conflicts.length > 0) {
         window.dispatchEvent(
           new CustomEvent('daily_ledger:conflicts_updated', { detail: { count: conflicts.length } })
+        );
+      }
+      if (pendingReview.length > 0) {
+        console.warn(
+          `${pendingReview.length} write(s) parked by the server for ledger review:`,
+          pendingReview.map((p) => p.localId)
+        );
+        window.dispatchEvent(
+          new CustomEvent('daily_ledger:conflicts_updated', { detail: { count: pendingReview.length } })
         );
       }
 

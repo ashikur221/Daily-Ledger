@@ -511,15 +511,24 @@ export default function LedgerPage({ initialType = '' }) {
     // de-duplicates identical creates), so they are still sent immediately.
     if (isOnline && !editTx) {
       try {
-        const { data } = await api.post('/transactions', record);
-        const rev = data?.transaction?.revision;
-        await db.transactions.update(localId, {
-          synced: true,
-          ...(rev !== undefined ? { baseRevision: rev, revision: rev } : {}),
+        const { data } = await api.post('/transactions', record, {
+          headers: { 'X-Ledger-Protocol-Version': '2' },
         });
-        await db.syncQueue
-          .where({ userId: getActiveUserId(), entity: 'transactions', localId })
-          .delete();
+        if (data?.pendingReview) {
+          // Phase 0: parked server-side for ledger review without applying its
+          // balance effect. Keep it queued so the durable conflict surface
+          // reports it — never silently de-queue it.
+          await refreshPendingCount();
+        } else {
+          const rev = data?.transaction?.revision;
+          await db.transactions.update(localId, {
+            synced: true,
+            ...(rev !== undefined ? { baseRevision: rev, revision: rev } : {}),
+          });
+          await db.syncQueue
+            .where({ userId: getActiveUserId(), entity: 'transactions', localId })
+            .delete();
+        }
       } catch {}
     }
 

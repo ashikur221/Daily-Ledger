@@ -31,25 +31,32 @@ const pullDeltas = async (req, res) => {
 
     res.json({
       serverTime,
-      transactions: transactions.map((t) => ({
-        localId: t.localId,
-        type: t.type,
-        amount: t.amount,
-        category: t.category,
-        account: t.account,
-        toAccount: t.toAccount,
-        date: t.date,
-        note: t.note,
-        receiptImage: t.receiptImage,
-        isDeleted: t.isDeleted ? 1 : 0,
-        synced: true,
-        // C3: the authoritative server revision MUST be returned so the client can
-        // store it as `baseRevision` and echo it back as `expectedRevision` on the
-        // next push. Omitting it forced the client to guess (default 1) and produced
-        // spurious 409 REVISION_CONFLICT errors for any record at revision > 1.
-        revision: t.revision ?? 1,
-        clientUpdatedAt: t.clientUpdatedAt || t.updatedAt,
-      })),
+      transactions: transactions.map((t) => {
+        // Phase 0: a write parked for ledger review is durable but its balance
+        // effect was deliberately NOT applied. It must never be represented as
+        // a normally applied/synced record on any other device.
+        const parked = t.ledgerStatus === 'pre_cutover_pending_review';
+        return {
+          localId: t.localId,
+          type: t.type,
+          amount: t.amount,
+          category: t.category,
+          account: t.account,
+          toAccount: t.toAccount,
+          date: t.date,
+          note: t.note,
+          receiptImage: t.receiptImage,
+          isDeleted: t.isDeleted ? 1 : 0,
+          synced: !parked,
+          ledgerStatus: t.ledgerStatus ?? 'legacy',
+          // C3: the authoritative server revision MUST be returned so the client can
+          // store it as `baseRevision` and echo it back as `expectedRevision` on the
+          // next push. Omitting it forced the client to guess (default 1) and produced
+          // spurious 409 REVISION_CONFLICT errors for any record at revision > 1.
+          revision: t.revision ?? 1,
+          clientUpdatedAt: t.clientUpdatedAt || t.updatedAt,
+        };
+      }),
       accounts: accounts.map((a) => ({
         localId: a.localId,
         name: a.name,

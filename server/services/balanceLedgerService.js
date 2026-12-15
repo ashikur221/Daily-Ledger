@@ -101,7 +101,12 @@ async function applyAtomicTransaction({
       if (existing) {
         if (operation === 'create' && (expectedRevision === undefined || expectedRevision === null)) {
           if (!existing.isDeleted && isSameFinancialPayload(existing, txData)) {
-            result = { transaction: existing, revision: existing.revision, deduplicated: true };
+            result = {
+              transaction: existing,
+              revision: existing.revision,
+              deduplicated: true,
+              pendingReview: existing.ledgerStatus === 'pre_cutover_pending_review',
+            };
             return;
           }
           throw new ConflictError(
@@ -132,7 +137,12 @@ async function applyAtomicTransaction({
       const nextRevision = existing ? existing.revision + 1 : 1;
       const isDelete = operation === 'delete' || Boolean(txData.isDeleted);
 
-      // Check if any target account is ledger_derived/quarantined and client is legacy (< v2)
+      // Park — never silently drop — any transaction whose balance effect cannot
+      // be applied. Two cases:
+      //   * `quarantined` accounts accept no deltas from ANY client, so a v2
+      //     write would otherwise be stored with the effect silently dropped.
+      //   * legacy (< v2) clients are not trusted to drive `ledger_derived`
+      //     deltas, so their writes are parked for review instead.
       const draftEffects = computeTxEffects({
         type: txData.type ?? existing?.type,
         amount: txData.amount ?? existing?.amount,
@@ -143,13 +153,16 @@ async function applyAtomicTransaction({
         isDeleted: false,
       });
       let isPreCutoverPendingReview = false;
-      if (Number(protocolVersion) < 2) {
-        for (const eff of draftEffects) {
-          const targetAcc = await resolveAccount({ userId, accountRef: eff.accountRef, session, AccountModel: AccModel });
-          if (targetAcc && (targetAcc.balanceMode === 'ledger_derived' || targetAcc.balanceMode === 'quarantined')) {
-            isPreCutoverPendingReview = true;
-            break;
-          }
+      for (const eff of draftEffects) {
+        const targetAcc = await resolveAccount({ userId, accountRef: eff.accountRef, session, AccountModel: AccModel });
+        if (!targetAcc) continue;
+        if (targetAcc.balanceMode === 'quarantined') {
+          isPreCutoverPendingReview = true;
+          break;
+        }
+        if (Number(protocolVersion) < 2 && targetAcc.balanceMode === 'ledger_derived') {
+          isPreCutoverPendingReview = true;
+          break;
         }
       }
 
@@ -294,14 +307,27 @@ async function applyAtomicTransaction({
         }
       }
 
-      result = { transaction: updatedTx, revision: nextRevision, deduplicated: false };
+      result = {
+        transaction: updatedTx,
+        revision: nextRevision,
+        deduplicated: false,
+        // Phase 0: the caller must surface a parked write separately instead of
+        // reporting it as synced — the row is durable but its balance effect was
+        // intentionally not applied.
+        pendingReview: isPreCutoverPendingReview,
+      };
     });
   } catch (err) {
     // Concurrent duplicate request hit E11000 and aborted cleanly: return canonical existing record
     if (err?.code === 11000) {
       const canonical = await TxModel.findOne({ userId, localId: txData.localId });
       if (canonical) {
-        return { transaction: canonical, revision: canonical.revision, deduplicated: true };
+        return {
+          transaction: canonical,
+          revision: canonical.revision,
+          deduplicated: true,
+          pendingReview: canonical.ledgerStatus === 'pre_cutover_pending_review',
+        };
       }
     }
     throw err;

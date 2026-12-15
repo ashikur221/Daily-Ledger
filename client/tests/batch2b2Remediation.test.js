@@ -57,9 +57,19 @@ test('C7: updates carry the authoritative baseRevision so the queue sends the ri
 });
 
 test('C7: creates stay on the conflict-free immediate POST path (scoped fix keeps create semantics)', () => {
-  assert.match(read('pages/DashboardPage.jsx'), /api\.post\('\/transactions', newTx\)/);
-  assert.match(read('pages/LedgerPage.jsx'), /api\.post\('\/transactions', record\)/);
-  assert.match(read('pages/TransactionsPage.jsx'), /api\.post\('\/transactions', record\)/);
+  // Batch 2C Phase 0: the immediate create POST now negotiates protocol v2 and
+  // checks `pendingReview`, so a parked write is never de-queued silently.
+  assert.match(read('pages/DashboardPage.jsx'), /api\.post\('\/transactions', newTx, \{/);
+  assert.match(read('pages/LedgerPage.jsx'), /api\.post\('\/transactions', record, \{/);
+  assert.match(read('pages/TransactionsPage.jsx'), /api\.post\('\/transactions', record, \{/);
+  for (const rel of TRANSACTION_WRITE_PAGES) {
+    assert.match(
+      read(rel),
+      /api\.post\('\/transactions', \w+, \{[\s\S]{0,80}?'X-Ledger-Protocol-Version': '2'/,
+      `${rel} must negotiate protocol v2 on the immediate create POST`
+    );
+    assert.match(read(rel), /if \(data\?\.pendingReview\) \{/, `${rel} must not de-queue a parked write`);
+  }
 });
 
 test('C7: the sync-queue push still negotiates protocol v2 and sends expectedRevision', () => {

@@ -46,7 +46,7 @@ const createTransaction = async (req, res) => {
       return res.status(400).json({ message: 'localId, type, amount, and date are required' });
     }
 
-    const { transaction } = await applyAtomicTransaction({
+    const { transaction, pendingReview } = await applyAtomicTransaction({
       userId: req.user._id,
       txData: req.body,
       operation: 'create',
@@ -54,7 +54,13 @@ const createTransaction = async (req, res) => {
       deviceId: req.headers['x-device-id'] || req.body?.deviceId || null,
     });
 
-    res.status(201).json({ transaction });
+    // Phase 0: a parked write is durable but its balance effect was intentionally
+    // not applied. Report that explicitly so no caller can mistake it for applied.
+    res.status(201).json({
+      transaction,
+      pendingReview: Boolean(pendingReview),
+      ledgerStatus: transaction?.ledgerStatus,
+    });
   } catch (err) {
     if (err instanceof ConflictError || err?.status === 409) {
       return res.status(409).json({
@@ -152,6 +158,9 @@ const syncTransactions = async (req, res) => {
     const synced = [];
     const syncedItems = [];
     const conflicts = [];
+    // Phase 0: writes the server durably stored but deliberately did NOT apply
+    // (parked for ledger review). They must never be reported as `synced`.
+    const pendingReview = [];
     let failed = 0;
 
     const protocolVersion = parseProtocolVersion(req);
@@ -159,7 +168,7 @@ const syncTransactions = async (req, res) => {
 
     for (const r of records) {
       try {
-        const { transaction, revision, deduplicated } = await applyAtomicTransaction({
+        const { transaction, revision, deduplicated, pendingReview: isParked } = await applyAtomicTransaction({
           userId: req.user._id,
           txData: r,
           operation: r.isDeleted ? 'delete' : 'upsert',
@@ -168,14 +177,23 @@ const syncTransactions = async (req, res) => {
           deviceId,
         });
         if (transaction) {
-          synced.push(transaction.localId);
-          syncedItems.push({
-            localId: transaction.localId,
-            revision: revision ?? transaction.revision,
-            deduplicated: Boolean(deduplicated),
-            serverRecord: transaction,
-            ledgerStatus: transaction.ledgerStatus,
-          });
+          if (isParked) {
+            pendingReview.push({
+              localId: transaction.localId,
+              code: 'PENDING_LEDGER_REVIEW',
+              serverRevision: revision ?? transaction.revision,
+              serverRecord: transaction,
+            });
+          } else {
+            synced.push(transaction.localId);
+            syncedItems.push({
+              localId: transaction.localId,
+              revision: revision ?? transaction.revision,
+              deduplicated: Boolean(deduplicated),
+              serverRecord: transaction,
+              ledgerStatus: transaction.ledgerStatus,
+            });
+          }
         }
       } catch (err) {
         failed += 1;
@@ -190,7 +208,7 @@ const syncTransactions = async (req, res) => {
       }
     }
 
-    res.json({ synced, syncedItems, failed, conflicts });
+    res.json({ synced, syncedItems, failed, conflicts, pendingReview });
   } catch (err) {
     res.status(500).json({ message: 'Sync error' });
   }
