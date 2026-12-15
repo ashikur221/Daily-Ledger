@@ -8,6 +8,7 @@ import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
 import { syncTwoWay, flushSyncQueue, getActiveUserId } from '../services/syncService';
 import { stampOwnership } from '../db/userScope';
+import ParkedWritesPanel from '../components/ParkedWritesPanel';
 
 export default function SettingsPage() {
   const { user, logout, isOnline, refreshPendingCount } = useAuth();
@@ -354,6 +355,9 @@ export default function SettingsPage() {
           </button>
         </div>
       </div>
+
+      {/* Sync Recovery — server-side parked writes (Batch 4 / F5) */}
+      <ParkedWritesPanel />
 
       {/* 3. Invite Family Member (Admin Only) */}
       {user?.role === 'admin' && (

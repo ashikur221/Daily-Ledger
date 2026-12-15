@@ -65,6 +65,29 @@ const legacySnapshotWriteSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+    // Batch 4 (F5) — resolution audit. A refused snapshot is NEVER auto-applied;
+    // the only permitted action is an explicit, idempotent acknowledgement that
+    // the server-authoritative balance stands. The row is retained (never
+    // deleted) so the full decision history survives. If the same record is
+    // refused again later it is re-parked (`state` back to `pending_review`) but
+    // these fields keep the previous resolution as audit history.
+    resolvedAt: {
+      type: Date,
+      default: null,
+    },
+    resolvedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    resolutionAction: {
+      type: String,
+      default: null,
+    },
+    resolutionNote: {
+      type: String,
+      default: null,
+    },
   },
   { timestamps: true }
 );
