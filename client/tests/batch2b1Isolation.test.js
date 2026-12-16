@@ -48,16 +48,26 @@ test('syncService.js pullDeltaChanges scopes by activeUserId and fences stale re
   assert.match(src, /await db\.accounts\.put\(\{ \.\.\.a, userId: myUserId/);
 });
 
-test('DashboardPage, accountService, AiPage, ReportsPage, SettingsPage use getScopedRecords', () => {
+test('DashboardPage, accountService, AiPage, ReportsPage, budgetNotificationService use getScopedRecords', () => {
   for (const rel of [
     'services/accountService.js',
     'pages/DashboardPage.jsx',
     'pages/AiPage.jsx',
     'pages/ReportsPage.jsx',
-    'pages/SettingsPage.jsx',
     'services/budgetNotificationService.js',
   ]) {
     const src = fs.readFileSync(path.join(CLIENT_SRC, rel), 'utf8');
     assert.match(src, /getScopedRecords\(/, `${rel} must use getScopedRecords`);
   }
+});
+
+test('SettingsPage binds the local restore path to the active user identity', () => {
+  // Export is now server-authored (the server scopes by req.user._id), so the
+  // page no longer needs a local `getScopedRecords` read. The local restore
+  // path must still bind every imported row to the active owner and must never
+  // clear another user's records.
+  const src = fs.readFileSync(path.join(CLIENT_SRC, 'pages/SettingsPage.jsx'), 'utf8');
+  assert.match(src, /getActiveUserId\(/);
+  assert.match(src, /stampOwnership\(/);
+  assert.match(src, /db\[table\]\.where\('userId'\)\.equals\(uid\)\.primaryKeys\(\)/);
 });

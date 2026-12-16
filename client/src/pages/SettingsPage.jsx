@@ -4,7 +4,7 @@ import { ICON_STROKE } from '../components/AppIcons';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
-import db, { getScopedRecords } from '../db/localDb';
+import db from '../db/localDb';
 import api from '../services/api';
 import { syncTwoWay, flushSyncQueue, getActiveUserId } from '../services/syncService';
 import { stampOwnership } from '../db/userScope';
@@ -45,41 +45,19 @@ export default function SettingsPage() {
   const handleExport = async () => {
     setExportLoading(true);
     try {
-      // 1. Gather all local IndexedDB records
-      const uid = getActiveUserId();
-      const [localTx, localAcc, localTools] = await Promise.all([
-        getScopedRecords('transactions', uid),
-        getScopedRecords('accounts', uid),
-        getScopedRecords('tools', uid),
-      ]);
+      // The server export is the authoritative, complete, checksummed snapshot
+      // (see server/services/backupFormat.js for the format contract). The client
+      // no longer builds its own divergent `version: '3.0'` payload.
+      const { data } = await api.get('/backup/export');
 
-      // 2. If online, fetch full cloud dump to ensure 100% complete migration
-      let payload = {
-        exportedAt: new Date().toISOString(),
-        userEmail: user?.email,
-        version: '3.0',
-        transactions: localTx,
-        accounts: localAcc,
-        tools: localTools,
-      };
-
-      if (isOnline) {
-        try {
-          const { data } = await api.get('/backup/export');
-          if (data && data.transactions) {
-            payload = data;
-          }
-        } catch {}
-      }
-
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `daily-ledger-full-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `daily-ledger-backup-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      toast.success('Full cloud & local backup downloaded successfully!');
+      toast.success('Verified backup downloaded successfully!');
     } catch (err) {
       toast.error('Export failed: ' + (err.response?.data?.message || err.message));
     } finally {
@@ -490,7 +468,7 @@ export default function SettingsPage() {
           Cloud Data Backup & Restore
         </h2>
         <p style={{ fontSize: '0.82rem', color: '#94a3b8', marginTop: '6px', lineHeight: 1.5 }}>
-          Export a complete, encrypted JSON copy of all transactions, accounts, and loan records to keep safely outside your browser.
+          Export a complete, verified JSON copy of all your transactions, accounts, loans and balance-ledger records to keep safely outside your browser. Backups are not encrypted — store the downloaded file securely.
         </p>
 
         <div style={{ marginTop: '16px', display: 'flex', gap: '14px', flexWrap: 'wrap' }}>

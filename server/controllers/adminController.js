@@ -4,6 +4,74 @@ const User = require('../models/User');
 const Transaction = require('../models/Transaction');
 const Account = require('../models/Account');
 const Tool = require('../models/Tool');
+const BalanceLedger = require('../models/BalanceLedger');
+const DeviceSyncState = require('../models/DeviceSyncState');
+const UploadReceipt = require('../models/UploadReceipt');
+const LegacySnapshotWrite = require('../models/LegacySnapshotWrite');
+const { buildBackupEnvelope, BACKUP_COLLECTIONS } = require('../services/backupFormat');
+
+// The user-owned collections that make up a complete backup, in the canonical
+// order declared by the backup contract. `transactions`/`accounts`/`tools`
+// carry soft-deleted (tombstone) rows too — a backup must be able to reproduce
+// deletions, so the export never filters on `isDeleted`.
+const BACKUP_SOURCE_MODELS = {
+  transactions: Transaction,
+  accounts: Account,
+  tools: Tool,
+  balanceLedger: BalanceLedger,
+  deviceSyncState: DeviceSyncState,
+  uploadReceipts: UploadReceipt,
+  legacySnapshotWrites: LegacySnapshotWrite,
+};
+
+// Read every collection for the user. When a session is supplied the reads are
+// pinned to it so the caller can obtain a single point-in-time snapshot.
+async function readUserRecords(userId, session) {
+  const run = (Model) => {
+    const query = Model.find({ userId }).lean();
+    return session ? query.session(session) : query;
+  };
+  const results = await Promise.all(BACKUP_COLLECTIONS.map((c) => run(BACKUP_SOURCE_MODELS[c])));
+  const data = {};
+  BACKUP_COLLECTIONS.forEach((collection, index) => {
+    data[collection] = results[index] || [];
+  });
+  return data;
+}
+
+// Snapshot consistency: prefer a MongoDB session with `snapshot` read concern so
+// the export cannot capture a mixture of incompatible financial states (e.g. a
+// BalanceLedger event applied but its Account.balance not yet visible). Falls
+// back to plain parallel reads on a standalone server / in unit tests where a
+// replica set session is unavailable. This only ever READS.
+async function loadBackupSnapshot(userId) {
+  const canUseSession = mongoose.connection && mongoose.connection.readyState === 1;
+  if (!canUseSession) return readUserRecords(userId, null);
+
+  let session;
+  try {
+    session = await mongoose.startSession();
+    let data;
+    await session.withTransaction(
+      async () => {
+        data = await readUserRecords(userId, session);
+      },
+      { readConcern: { level: 'snapshot' }, readPreference: 'primary' }
+    );
+    return data;
+  } catch (err) {
+    // Standalone / session-unavailable — degrade to a consistent-as-possible read.
+    return readUserRecords(userId, null);
+  } finally {
+    if (session) {
+      try {
+        await session.endSession();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
 
 // POST /api/invite — Admin creates an invite for a new member
 const createInvite = async (req, res) => {
@@ -191,30 +259,29 @@ const deleteUser = async (req, res) => {
   }
 };
 
-// GET /api/backup/export — full data export for authenticated user
+// GET /api/backup/export — authoritative snapshot export for the authenticated user
 const exportBackup = async (req, res) => {
   try {
-    const [transactions, accounts, tools] = await Promise.all([
-      Transaction.find({ userId: req.user._id, isDeleted: false }),
-      Account.find({ userId: req.user._id, isDeleted: false }),
-      Tool.find({ userId: req.user._id, isDeleted: false }),
-    ]);
+    const data = await loadBackupSnapshot(req.user._id);
 
-    const backup = {
-      exportedAt: new Date().toISOString(),
+    const envelope = buildBackupEnvelope({
+      source: 'server',
       userId: req.user._id,
       userEmail: req.user.email,
-      version: '2.0',
-      transactions,
-      accounts,
-      tools,
-    };
+      data,
+    });
 
-    res.setHeader('Content-Disposition', `attachment; filename=daily-ledger-backup-${Date.now()}.json`);
+    // Generated on demand and streamed straight to the client: nothing is ever
+    // written to disk or object storage, so no uploaded backup file is retained.
     res.setHeader('Content-Type', 'application/json');
-    res.json(backup);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="daily-ledger-backup-${new Date().toISOString().slice(0, 10)}.json"`
+    );
+    res.json(envelope);
   } catch (err) {
-    res.status(500).json({ message: 'Export error' });
+    console.error('Backup export error:', err);
+    res.status(500).json({ message: 'Backup export failed' });
   }
 };
 

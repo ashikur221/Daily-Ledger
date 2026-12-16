@@ -46,7 +46,8 @@ jobs:
 
       # Runs the real MongoDB 8.0 replica-set integration suites (Batch 1 / 2A /
       # 2B-1) together with the completed Phase 2 suites (Batch 2C Phase-0 sync,
-      # Batch 2B-2 sync contract, Batch 4 recovery F5) and the auth/unit suites.
+      # Batch 2B-2 sync contract, Batch 4 recovery F5), the Phase 3-0/3A backup
+      # export suites, and the auth/unit suites.
       # Every replica-set suite reads MONGO_REPLICA_TEST_URI (pointing at the
       # throwaway local replica set) and explicitly refuses to use MONGODB_URI, so
       # no production database can be touched.
@@ -63,6 +64,7 @@ jobs:
             tests/batch2cPhase0Sync.test.js \
             tests/syncContractBatch2B2.test.js \
             tests/batch4RecoveryF5.test.js \
+            tests/backupExport3A.test.js \
             tests/authBatch4.test.js \
             tests/authBatch3.test.js \
             tests/authBatch2.test.js \
