@@ -22,6 +22,7 @@ import { ICON_STROKE } from './components/AppIcons';
 import ScrollToTop from './components/ScrollToTop';
 import PageTransition from './components/PageTransition';
 import SyncConflictBanner from './components/SyncConflictBanner';
+import NeedsAttentionBanner from './components/NeedsAttentionBanner';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider, useToast } from './context/ToastContext';
 import { ConfirmProvider } from './context/ConfirmContext';
@@ -390,6 +391,8 @@ function AppContent() {
       <main className="main-content">
         {/* C4: surface unresolved sync conflicts so losing writes are inspectable/restorable */}
         <SyncConflictBanner />
+        {/* Phase 2.1 Batch 1: surface writes that exhausted their bounded retries and are recoverable */}
+        <NeedsAttentionBanner />
         <React.Suspense fallback={<RouteSuspenseFallback />}>
           <PageTransition>
             {(displayLocation) => (

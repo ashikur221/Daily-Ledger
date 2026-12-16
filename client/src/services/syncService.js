@@ -427,10 +427,29 @@ export const getPendingCount = async () => {
 };
 
 /**
+ * Batch 2.1: count the active user's writes that exhausted their bounded retries
+ * and are durably flagged `needsAttention`. Used to surface a user-facing count.
+ * Scoped strictly to the active user; returns 0 when no identity is bound.
+ */
+export const getNeedsAttentionCount = async () => {
+  const myUserId = getActiveUserId();
+  if (!myUserId) return 0;
+  return db.syncQueue
+    .where('userId')
+    .equals(myUserId)
+    .filter((item) => item.needsAttention === true)
+    .count();
+};
+
+/**
  * Batch 2 (L4): safe recovery for writes that exhausted their bounded retries
  * and were durably flagged `needsAttention`. Resets their retry state so the
  * next flush tries again; the queue row is never deleted, so nothing is lost if
  * the write fails again. Scoped strictly to the active user.
+ *
+ * Batch 2.1: only `needsAttention` rows are eligible — a row still inside its
+ * backoff window is left untouched (the caller flushes afterwards, which applies
+ * the existing bounded-retry rules and the conflict-first de-queue ordering).
  */
 export const retryNeedsAttention = async () => {
   const myUserId = getActiveUserId();
