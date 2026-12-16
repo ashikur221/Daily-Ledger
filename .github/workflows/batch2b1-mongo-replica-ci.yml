@@ -3,7 +3,12 @@ name: Batch 2B-1 MongoDB Replica Set CI Verification
 on:
   push:
     branches:
+      # Historical trigger — retained so existing branch protection is unchanged.
       - feat/p0-balance-integrity-batch-2b-1
+      # Active Phase 2.1 implementation branch — this is the trigger that was
+      # missing: the branch carrying the completed Phase 2 work must receive the
+      # replica-set, Phase 2 and client checks.
+      - fix/p0-batch2b1-local-user-isolation
   workflow_dispatch:
 
 jobs:
@@ -39,9 +44,57 @@ jobs:
         working-directory: server
         run: npm ci
 
-      - name: Run Batch 2B-1 + 2A + 1 MongoDB 8.0 Replica Set & unit tests
+      # Runs the real MongoDB 8.0 replica-set integration suites (Batch 1 / 2A /
+      # 2B-1) together with the completed Phase 2 suites (Batch 2C Phase-0 sync,
+      # Batch 2B-2 sync contract, Batch 4 recovery F5) and the auth/unit suites.
+      # Every replica-set suite reads MONGO_REPLICA_TEST_URI (pointing at the
+      # throwaway local replica set) and explicitly refuses to use MONGODB_URI, so
+      # no production database can be touched.
+      - name: Run Phase 2 + MongoDB 8.0 Replica Set & unit tests
         working-directory: server
         env:
           MONGO_REPLICA_TEST_URI: mongodb://127.0.0.1:27017/daily_ledger_batch2b1_test?replicaSet=rs0
         run: |
-          node --test tests/balanceIntegrityBatch2B1Mongo.test.js tests/balanceIntegrityBatch2AMongo.test.js tests/balanceIntegrityMongoReplica.test.js tests/balanceIntegrityBatch1.test.js tests/authBatch4.test.js tests/authBatch3.test.js tests/authBatch2.test.js tests/tokenHash.test.js tests/userSerialization.test.js tests/proxyCors.test.js
+          node --test \
+            tests/balanceIntegrityBatch2B1Mongo.test.js \
+            tests/balanceIntegrityBatch2AMongo.test.js \
+            tests/balanceIntegrityMongoReplica.test.js \
+            tests/balanceIntegrityBatch1.test.js \
+            tests/batch2cPhase0Sync.test.js \
+            tests/syncContractBatch2B2.test.js \
+            tests/batch4RecoveryF5.test.js \
+            tests/authBatch4.test.js \
+            tests/authBatch3.test.js \
+            tests/authBatch2.test.js \
+            tests/tokenHash.test.js \
+            tests/userSerialization.test.js \
+            tests/proxyCors.test.js
+
+  client-verification:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install client dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Lint
+        working-directory: client
+        run: npm run lint
+
+      # Runs the client suite, including the DOM-based recovery-UI tests
+      # (NeedsAttentionBanner / ParkedWritesPanel) via the jsdom harness.
+      - name: Test
+        working-directory: client
+        run: npm test
+
+      - name: Build
+        working-directory: client
+        run: npm run build
