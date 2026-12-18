@@ -9,6 +9,7 @@ const DeviceSyncState = require('../models/DeviceSyncState');
 const UploadReceipt = require('../models/UploadReceipt');
 const LegacySnapshotWrite = require('../models/LegacySnapshotWrite');
 const { buildBackupEnvelope, BACKUP_COLLECTIONS } = require('../services/backupFormat');
+const { restoreBackup, RestoreError } = require('../services/restoreService');
 
 // The user-owned collections that make up a complete backup, in the canonical
 // order declared by the backup contract. `transactions`/`accounts`/`tools`
@@ -285,110 +286,56 @@ const exportBackup = async (req, res) => {
   }
 };
 
-// POST /api/backup/import — Full cloud restore and migration (supports merge or complete replace)
+// POST /api/backup/import — Restore a validated backup for the authenticated user.
+//
+// Body: { backup: <envelope>, mode: 'merge' | 'replace', confirm: boolean }
+//   * merge (default) — non-destructive, revision-aware reconciliation; existing
+//     records are never deleted and a newer server revision is never overwritten.
+//   * replace         — destructive; requires `confirm: true` and is guarded by a
+//     verified, durably stored pre-restore snapshot (see services/restoreService).
+//
+// Validation (format/schema/checksum/ownership/references/reconciliation) and
+// the whole application run atomically inside one database transaction. A
+// failure rolls everything back and is reported as such — this endpoint never
+// claims a partial success.
 const importBackup = async (req, res) => {
   try {
-    const { transactions = [], accounts = [], tools = [], mode = 'merge' } = req.body;
-
-    const userId = req.user._id;
-
-    // In 'replace' mode, safely archive or remove existing records before importing
-    if (mode === 'replace') {
-      await Promise.all([
-        Transaction.deleteMany({ userId }),
-        Account.deleteMany({ userId }),
-        Tool.deleteMany({ userId }),
-      ]);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const envelope = body.backup && typeof body.backup === 'object' ? body.backup : null;
+    if (!envelope) {
+      return res.status(400).json({
+        message: 'A backup envelope is required — send { backup, mode, confirm }',
+        code: 'MISSING_BACKUP',
+      });
     }
 
-    // Helper to normalize transactions from either Mongo dumps or local browser JSON
-    const txRecords = transactions.map((t) => ({
-      userId,
-      localId: t.localId || t.id || t._id?.toString() || new mongoose.Types.ObjectId().toString(),
-      type: t.type || 'expense',
-      amount: Number(t.amount) || 0,
-      category: t.category || 'General',
-      account: t.account || 'Cash in Hand',
-      toAccount: t.toAccount || '',
-      date: t.date ? new Date(t.date) : new Date(),
-      note: t.note || t.title || '',
-      receiptImage: t.receiptImage || null,
-      isDeleted: t.isDeleted === 1 || t.isDeleted === true,
-      clientUpdatedAt: t.clientUpdatedAt ? new Date(t.clientUpdatedAt) : new Date(),
-    }));
+    const mode = body.mode === 'replace' ? 'replace' : 'merge';
 
-    // Helper to normalize accounts
-    const acRecords = accounts.map((a) => ({
-      userId,
-      localId: a.localId || a.id || a._id?.toString() || new mongoose.Types.ObjectId().toString(),
-      name: a.name || 'Account',
-      type: a.type || 'bank',
-      balance: Number(a.balance) || 0,
-      isDeleted: a.isDeleted === 1 || a.isDeleted === true,
-      clientUpdatedAt: a.clientUpdatedAt ? new Date(a.clientUpdatedAt) : new Date(),
-    }));
-
-    // Helper to normalize tools (debts/repayments)
-    const tlRecords = tools.map((tool) => ({
-      userId,
-      localId: tool.localId || tool.id || tool._id?.toString() || new mongoose.Types.ObjectId().toString(),
-      toolType: tool.toolType || (tool.data?.type ? 'debt' : 'savings_goal'),
-      data: tool.data || tool,
-      isDeleted: tool.isDeleted === 1 || tool.isDeleted === true,
-      clientUpdatedAt: tool.clientUpdatedAt ? new Date(tool.clientUpdatedAt) : new Date(),
-    }));
-
-    // Bulk upsert into MongoDB Atlas
-    const [txResults, acResults, tlResults] = await Promise.all([
-      Promise.allSettled(
-        txRecords.map((t) =>
-          Transaction.findOneAndUpdate(
-            { userId, localId: t.localId },
-            { $set: t },
-            { upsert: true, new: true, setDefaultsOnInsert: true }
-          )
-        )
-      ),
-      Promise.allSettled(
-        acRecords.map((a) =>
-          Account.findOneAndUpdate(
-            { userId, localId: a.localId },
-            { $set: a },
-            { upsert: true, new: true, setDefaultsOnInsert: true }
-          )
-        )
-      ),
-      Promise.allSettled(
-        tlRecords.map((tool) =>
-          Tool.findOneAndUpdate(
-            { userId, localId: tool.localId },
-            { $set: tool },
-            { upsert: true, new: true, setDefaultsOnInsert: true }
-          )
-        )
-      ),
-    ]);
-
-    const txSuccess = txResults.filter((r) => r.status === 'fulfilled').map((r) => r.value);
-    const acSuccess = acResults.filter((r) => r.status === 'fulfilled').map((r) => r.value);
-    const tlSuccess = tlResults.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+    const outcome = await restoreBackup({
+      userId: req.user._id,
+      envelope,
+      mode,
+      confirm: body.confirm === true,
+    });
 
     res.json({
-      message: mode === 'replace' ? 'Full restore complete (replaced)' : 'Merge complete',
-      imported: {
-        transactions: txSuccess.length,
-        accounts: acSuccess.length,
-        tools: tlSuccess.length,
-      },
-      restoredRecords: {
-        transactions: txSuccess,
-        accounts: acSuccess,
-        tools: tlSuccess,
-      },
+      message:
+        mode === 'replace'
+          ? `Full restore complete — existing records replaced (safety snapshot ${outcome.preRestoreSnapshotId}).`
+          : 'Merge complete — existing records preserved.',
+      mode,
+      outcome,
     });
   } catch (err) {
+    if (err instanceof RestoreError) {
+      return res.status(err.status).json({ message: err.message, code: err.code, details: err.details });
+    }
     console.error('Import error:', err);
-    res.status(500).json({ message: 'Import error: ' + err.message });
+    res.status(500).json({
+      message: 'Import failed and was rolled back',
+      code: 'RESTORE_ROLLED_BACK',
+      rolledBack: true,
+    });
   }
 };
 

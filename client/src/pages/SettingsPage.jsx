@@ -75,8 +75,8 @@ export default function SettingsPage() {
     const ok = await confirm({
       title: isReplace ? 'Replace All Ledger Data' : 'Merge Backup Records',
       message: isReplace
-        ? '⚠️ WARNING: Replace mode will overwrite your current ledger and replace all transactions, accounts, and tools with the backup data. Are you sure you want to proceed?'
-        : 'Import will MERGE all records from the backup file into your existing ledger. Continue?',
+        ? 'WARNING: Replace is destructive. The server first takes a verified pre-restore safety snapshot, then replaces all your transactions, accounts, tools and balance-ledger history with this backup. Continue?'
+        : 'Import will MERGE this backup into your existing ledger. Existing records are preserved and a newer server revision is never overwritten. Continue?',
       confirmText: isReplace ? 'Replace Everything' : 'Merge Records',
       danger: isReplace,
     });
@@ -85,30 +85,35 @@ export default function SettingsPage() {
     setImportLoading(true);
     try {
       const text = await importFile.text();
-      const json = JSON.parse(text);
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new Error('This file is not valid JSON.');
+      }
 
-      const transactions = Array.isArray(json.transactions)
-        ? json.transactions
-        : Array.isArray(json)
-        ? json
-        : [];
+      // The server is the authority for restore: the file must be a complete
+      // `daily-ledger-backup` envelope (format/schemaVersion/checksum). The
+      // server validates it, then merges or replaces inside one transaction and
+      // reports explicit per-record outcomes — the client never decides what is
+      // written to the cloud.
+      if (!json || json.format !== 'daily-ledger-backup') {
+        throw new Error('This file is not a Daily Ledger backup (missing the "daily-ledger-backup" format marker).');
+      }
+
+      const transactions = Array.isArray(json.transactions) ? json.transactions : [];
       const accounts = Array.isArray(json.accounts) ? json.accounts : [];
       const tools = Array.isArray(json.tools) ? json.tools : [];
 
-      if (transactions.length === 0 && accounts.length === 0 && tools.length === 0) {
-        throw new Error('No valid financial records found in this JSON file.');
-      }
-
-      // 1. If online, send directly to MongoDB Atlas for cloud persistence
-      let serverRes = null;
+      // 1. If online, restore through the server (validated + atomic).
+      let outcome = null;
       if (isOnline) {
         const { data } = await api.post('/backup/import', {
-          transactions,
-          accounts,
-          tools,
+          backup: json,
           mode: importMode,
+          confirm: isReplace,
         });
-        serverRes = data;
+        outcome = data.outcome;
       }
 
       // 2. Update local IndexedDB (Dexie) for the active user only.
@@ -176,13 +181,25 @@ export default function SettingsPage() {
       // Dispatch global refresh event so all open pages reload data
       window.dispatchEvent(new CustomEvent('daily_ledger:data_updated', { detail: { pulled: transactions.length } }));
 
-      toast.success(
-        `Restore successful! Restored ${transactions.length} transactions, ${accounts.length} accounts, and ${tools.length} debts/loans into local & cloud databases.`
-      );
+      if (outcome) {
+        const t = outcome.totals || {};
+        const skipped = (t.skippedNewer || 0) + (t.conflicts || 0);
+        toast.success(
+          `Restore complete (${isReplace ? 'replace' : 'merge'}): ${t.inserted || 0} added, ${t.updated || 0} updated, ` +
+            `${t.unchanged || 0} unchanged${skipped ? `, ${skipped} left untouched` : ''}.`
+        );
+      } else {
+        toast.success(
+          `Restored ${transactions.length} transactions, ${accounts.length} accounts and ${tools.length} debts/loans into the local database. ` +
+            'Reconnect and re-import to apply this backup to the cloud.'
+        );
+      }
       setImportFile(null);
     } catch (err) {
       console.error(err);
-      toast.error('Import failed: ' + (err.response?.data?.message || err.message));
+      const details = err.response?.data?.details;
+      const suffix = details?.reason ? ` (${details.reason})` : '';
+      toast.error('Import failed: ' + (err.response?.data?.message || err.message) + suffix);
     } finally {
       setImportLoading(false);
     }
