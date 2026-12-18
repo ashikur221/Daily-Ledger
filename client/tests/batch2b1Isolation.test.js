@@ -63,11 +63,19 @@ test('DashboardPage, accountService, AiPage, ReportsPage, budgetNotificationServ
 
 test('SettingsPage binds the local restore path to the active user identity', () => {
   // Export is now server-authored (the server scopes by req.user._id), so the
-  // page no longer needs a local `getScopedRecords` read. The local restore
-  // path must still bind every imported row to the active owner and must never
-  // clear another user's records.
-  const src = fs.readFileSync(path.join(CLIENT_SRC, 'pages/SettingsPage.jsx'), 'utf8');
-  assert.match(src, /getActiveUserId\(/);
-  assert.match(src, /stampOwnership\(/);
-  assert.match(src, /db\[table\]\.where\('userId'\)\.equals\(uid\)\.primaryKeys\(\)/);
+  // page no longer needs a local `getScopedRecords` read. Since Phase 3C the
+  // local restore itself is delegated to `localRestoreService`, which owns the
+  // validation and the per-user scoping; the page must only resolve the active
+  // identity and hand it to that service (never clear another user's records).
+  const page = fs.readFileSync(path.join(CLIENT_SRC, 'pages/SettingsPage.jsx'), 'utf8');
+  assert.match(page, /getActiveUserId\(/, 'the page resolves the active user');
+  assert.match(page, /restoreLocalBackup\(/, 'the page delegates the local restore to the validated service');
+  assert.match(page, /userId:\s*uid/, 'the active user id is passed to the restore service');
+
+  // The ownership binding now lives in the restore service: every write is
+  // scoped to the resolved owner and unknown identities fail closed.
+  const service = fs.readFileSync(path.join(CLIENT_SRC, 'services/localRestoreService.js'), 'utf8');
+  assert.match(service, /\.where\('userId'\)\.equals\(owner\)/, 'the service scopes every read/write by owner');
+  assert.match(service, /resolveRestoreOwner/, 'the service resolves a safe owner');
+  assert.match(service, /NO_ACTIVE_USER/, 'an unresolvable identity fails closed');
 });

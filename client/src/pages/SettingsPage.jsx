@@ -4,10 +4,9 @@ import { ICON_STROKE } from '../components/AppIcons';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
-import db from '../db/localDb';
 import api from '../services/api';
 import { syncTwoWay, flushSyncQueue, getActiveUserId } from '../services/syncService';
-import { stampOwnership } from '../db/userScope';
+import { restoreLocalBackup } from '../services/localRestoreService';
 import ParkedWritesPanel from '../components/ParkedWritesPanel';
 
 export default function SettingsPage() {
@@ -101,104 +100,55 @@ export default function SettingsPage() {
         throw new Error('This file is not a Daily Ledger backup (missing the "daily-ledger-backup" format marker).');
       }
 
-      const transactions = Array.isArray(json.transactions) ? json.transactions : [];
-      const accounts = Array.isArray(json.accounts) ? json.accounts : [];
-      const tools = Array.isArray(json.tools) ? json.tools : [];
+      const uid = getActiveUserId();
 
-      // 1. If online, restore through the server (validated + atomic).
-      let outcome = null;
+      // 1. Online: the server is the authority — it validates the envelope,
+      //    merges or replaces the cloud copy atomically and reports explicit
+      //    per-record outcomes. Only after that is server acceptance proven, so
+      //    only then may the local mirror be marked `synced`.
+      let serverOutcome = null;
       if (isOnline) {
         const { data } = await api.post('/backup/import', {
           backup: json,
           mode: importMode,
           confirm: isReplace,
         });
-        outcome = data.outcome;
+        serverOutcome = data.outcome;
       }
 
-      // 2. Update local IndexedDB (Dexie) for the active user only.
-      // Never clear another user's local records to resolve an import.
-      const uid = getActiveUserId();
-      if (importMode === 'replace' && uid) {
-        await Promise.all(
-          ['transactions', 'accounts', 'tools', 'syncQueue'].map(async (table) => {
-            const keys = await db[table].where('userId').equals(uid).primaryKeys();
-            if (keys.length > 0) await db[table].bulkDelete(keys);
-          })
-        );
-      }
+      // 2. Local IndexedDB (Dexie) restore for the active user only. This is the
+      //    OFFLINE-SAFE path: it re-verifies the envelope checksum, ownership,
+      //    record relationships and financial integrity, then merges/replaces
+      //    inside ONE Dexie transaction. Imported rows are written `synced:
+      //    false` (and queued as pending uploads) unless the server already
+      //    accepted this backup, and no other user's data, no `syncQueue`/
+      //    `syncConflicts`/notification row is ever cleared.
+      const localOutcome = await restoreLocalBackup({
+        envelope: json,
+        mode: importMode,
+        confirm: isReplace,
+        userId: uid,
+        serverAccepted: serverOutcome != null,
+      });
 
-      // Put records locally with synced flag, stamping the active owner so
-      // imported rows are never left ownerless or assigned to another user.
-      if (transactions.length > 0 && uid) {
-        await db.transactions.bulkPut(
-          transactions.map((t) =>
-            stampOwnership(
-              {
-                ...t,
-                localId: t.localId || t.id || t._id?.toString(),
-                synced: true,
-                isDeleted: t.isDeleted ? 1 : 0,
-              },
-              uid
-            )
-          )
-        );
-      }
-
-      if (accounts.length > 0 && uid) {
-        await db.accounts.bulkPut(
-          accounts.map((a) =>
-            stampOwnership(
-              {
-                ...a,
-                localId: a.localId || a.id || a._id?.toString(),
-                synced: true,
-                isDeleted: a.isDeleted ? 1 : 0,
-              },
-              uid
-            )
-          )
-        );
-      }
-
-      if (tools.length > 0 && uid) {
-        await db.tools.bulkPut(
-          tools.map((tl) =>
-            stampOwnership(
-              {
-                ...tl,
-                localId: tl.localId || tl.id || tl._id?.toString(),
-                synced: true,
-                isDeleted: tl.isDeleted ? 1 : 0,
-              },
-              uid
-            )
-          )
-        );
-      }
+      const outcome = serverOutcome || localOutcome;
 
       // Dispatch global refresh event so all open pages reload data
-      window.dispatchEvent(new CustomEvent('daily_ledger:data_updated', { detail: { pulled: transactions.length } }));
+      window.dispatchEvent(new CustomEvent('daily_ledger:data_updated', { detail: { pulled: outcome.totals?.inserted || 0 } }));
 
-      if (outcome) {
-        const t = outcome.totals || {};
-        const skipped = (t.skippedNewer || 0) + (t.conflicts || 0);
-        toast.success(
-          `Restore complete (${isReplace ? 'replace' : 'merge'}): ${t.inserted || 0} added, ${t.updated || 0} updated, ` +
-            `${t.unchanged || 0} unchanged${skipped ? `, ${skipped} left untouched` : ''}.`
-        );
-      } else {
-        toast.success(
-          `Restored ${transactions.length} transactions, ${accounts.length} accounts and ${tools.length} debts/loans into the local database. ` +
-            'Reconnect and re-import to apply this backup to the cloud.'
-        );
-      }
+      const t = outcome.totals || {};
+      const skipped = (t.skippedNewer || 0) + (t.conflicts || 0);
+      toast.success(
+        `Restore complete (${isReplace ? 'replace' : 'merge'}): ${t.inserted || 0} added, ${t.updated || 0} updated, ` +
+          `${t.unchanged || 0} unchanged${skipped ? `, ${skipped} left untouched` : ''}.` +
+          (serverOutcome ? '' : ' Reconnect to upload the restored records to the cloud.')
+      );
       setImportFile(null);
     } catch (err) {
       console.error(err);
-      const details = err.response?.data?.details;
-      const suffix = details?.reason ? ` (${details.reason})` : '';
+      const details = err.response?.data?.details || err.details;
+      const reason = details?.reason || (err.name === 'LocalRestoreError' ? err.code : undefined);
+      const suffix = reason ? ` (${reason})` : '';
       toast.error('Import failed: ' + (err.response?.data?.message || err.message) + suffix);
     } finally {
       setImportLoading(false);
