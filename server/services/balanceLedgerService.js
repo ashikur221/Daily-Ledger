@@ -5,6 +5,7 @@ const Transaction = require('../models/Transaction');
 const BalanceLedger = require('../models/BalanceLedger');
 const UploadReceipt = require('../models/UploadReceipt');
 const DeviceSyncState = require('../models/DeviceSyncState');
+const { roundMoney } = require('./money');
 
 class ConflictError extends Error {
   constructor(message, code, serverRecord = null) {
@@ -20,8 +21,10 @@ class ConflictError extends Error {
 function isSameFinancialPayload(existing, incoming) {
   return (
     existing.type === incoming.type &&
-    Number(existing.amount) === Number(incoming.amount) &&
-    Number(existing.fee || 0) === Number(incoming.fee || 0) &&
+    // Compare at currency precision: a replayed write whose amount differs only
+    // below the minor unit is the same financial payload, not a conflict.
+    roundMoney(existing.amount) === roundMoney(incoming.amount) &&
+    roundMoney(existing.fee || 0) === roundMoney(incoming.fee || 0) &&
     String(existing.account || '') === String(incoming.account || '') &&
     String(existing.toAccount || '') === String(incoming.toAccount || '') &&
     (existing.accountLocalId || null) === (incoming.accountLocalId || null) &&
@@ -33,8 +36,10 @@ function isSameFinancialPayload(existing, incoming) {
 
 function computeTxEffects(tx) {
   if (!tx || tx.isDeleted) return [];
-  const amount = Number(tx.amount) || 0;
-  if (amount <= 0) return [];
+  // Round the money once, at the ledger boundary: a non-finite / invalid amount
+  // collapses to 0 and therefore produces no balance effect at all.
+  const amount = roundMoney(tx.amount);
+  if (!(amount > 0)) return [];
 
   if (tx.type === 'income') {
     return [{ accountRef: tx.accountLocalId || tx.account, eventType: 'income', delta: amount }];
@@ -44,7 +49,7 @@ function computeTxEffects(tx) {
   }
   if (tx.type === 'transfer') {
     const effects = [];
-    const fee = Math.max(0, Number(tx.fee) || 0);
+    const fee = roundMoney(tx.fee);
     if (tx.accountLocalId || tx.account) {
       effects.push({ accountRef: tx.accountLocalId || tx.account, eventType: 'transfer_debit', delta: -amount });
       // The transfer fee is a cost borne by the source account. It is recorded as
@@ -239,8 +244,10 @@ async function applyAtomicTransaction({
         {
           $set: {
             type: txData.type ?? existing?.type,
-            amount: txData.amount ?? existing?.amount,
-            fee: txData.fee ?? existing?.fee ?? 0,
+            // Persist at currency precision so the stored amount, the ledger
+            // delta and every later sum agree exactly (round once, at the write).
+            amount: roundMoney(txData.amount ?? existing?.amount),
+            fee: roundMoney(txData.fee ?? existing?.fee ?? 0),
             category: txData.category ?? existing?.category ?? '',
             account: txData.account ?? existing?.account ?? '',
             toAccount: txData.toAccount ?? existing?.toAccount ?? '',

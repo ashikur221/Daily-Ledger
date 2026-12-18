@@ -62,6 +62,7 @@ jobs:
             tests/balanceIntegrityBatch2AMongo.test.js \
             tests/balanceIntegrityMongoReplica.test.js \
             tests/balanceIntegrityBatch1.test.js \
+            tests/batch4dMoneyPrecision.test.js \
             tests/batch2cPhase0Sync.test.js \
             tests/syncContractBatch2B2.test.js \
             tests/batch4RecoveryF5.test.js \

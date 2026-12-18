@@ -4,6 +4,7 @@ import { queueSync, getActiveUserId } from './syncService';
 import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { isServerDerivedAccount } from '../utils/balanceRules';
 import { resolveAccountRef } from '../utils/accountResolution';
+import { addMoney, isValidMoneyAmount, roundMoney } from '../utils/money';
 
 /**
  * Fetch all active accounts from local Dexie database for the active user
@@ -39,8 +40,10 @@ export async function adjustAccountBalance(accountName, delta, defaultType = 'ba
   const name = (accountName || '').trim();
   const providedLocalId = Boolean(accountLocalId && String(accountLocalId).trim());
   if ((!name && !providedLocalId) || !delta) return null;
-  const numDelta = Number(delta);
-  if (isNaN(numDelta) || numDelta === 0) return null;
+  // Round the delta once, at the write boundary. A non-finite, sub-minor-unit
+  // or zero delta is a no-op rather than a balance-corrupting write.
+  const numDelta = roundMoney(delta);
+  if (numDelta === 0) return null;
 
   try {
     const myUserId = getActiveUserId();
@@ -70,7 +73,7 @@ export async function adjustAccountBalance(accountName, delta, defaultType = 'ba
         return existing;
       }
 
-      const newBal = (Number(existing.balance) || 0) + numDelta;
+      const newBal = addMoney(existing.balance, numDelta);
       updatedAccount = preserveOwnership({
         ...existing,
         balance: newBal,
@@ -137,8 +140,10 @@ export async function recordInterAccountTransfer({
 }) {
   const fromName = (fromAccount || '').trim();
   const toName = (toAccount || '').trim();
-  const numAmount = Number(amount);
-  const numFee = Math.max(0, Number(fee) || 0);
+  // Round both principal and fee once, at the boundary, so the debit
+  // (amount + fee) and the credit (amount) are computed at currency precision.
+  const numAmount = roundMoney(amount);
+  const numFee = roundMoney(Math.max(0, Number(fee) || 0));
 
   if (!fromName || !toName) {
     throw new Error('Please select both source and destination accounts.');
@@ -146,7 +151,7 @@ export async function recordInterAccountTransfer({
   if (fromName.toLowerCase() === toName.toLowerCase()) {
     throw new Error('Source and destination accounts must be different.');
   }
-  if (isNaN(numAmount) || numAmount <= 0) {
+  if (!isValidMoneyAmount(amount)) {
     throw new Error('Please enter a valid transfer amount.');
   }
 
@@ -177,7 +182,7 @@ export async function recordInterAccountTransfer({
   const toId = toRef.account.localId;
 
   // 1. Deduct (amount + fee) from source
-  await adjustAccountBalance(fromName, -(numAmount + numFee), 'bank', { accountLocalId: fromId, allowCreate: false });
+  await adjustAccountBalance(fromName, -addMoney(numAmount, numFee), 'bank', { accountLocalId: fromId, allowCreate: false });
 
   // 2. Add amount to destination
   await adjustAccountBalance(toName, numAmount, 'bank', { accountLocalId: toId, allowCreate: false });

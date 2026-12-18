@@ -2,6 +2,7 @@ import db from '../db/localDb';
 import { getActiveUserId } from './syncService';
 import { normalizeUserId, isUsableUserId } from '../db/userScope';
 import { verifyBackupEnvelope } from './backupFormat';
+import { roundMoney, sumMoney, nearlyEqualMoney } from '../utils/money';
 
 /**
  * Phase 3C — Offline Import/Restore Safety.
@@ -197,7 +198,8 @@ export function validateReferences(envelope) {
 
 // A ledger_derived account's balance is `openingBalance + Σ(delta)` (mirrors
 // services/balanceAuditService). A snapshot that fails this is internally
-// inconsistent and must never be applied.
+// inconsistent and must never be applied. The sum is unrounded and rounded once;
+// the comparison tolerates sub-cent binary drift.
 export function validateReconciliation(envelope) {
   const byAccount = new Map();
   for (const ev of envelope.balanceLedger) {
@@ -209,14 +211,14 @@ export function validateReconciliation(envelope) {
   for (const acc of envelope.accounts) {
     if (acc.balanceMode !== 'ledger_derived') continue;
     const events = byAccount.get(String(acc.localId)) || [];
-    const ledgerSum = events.reduce((sum, e) => sum + (Number(e.delta) || 0), 0);
-    const expected = (Number(acc.openingBalance) || 0) + ledgerSum;
-    if (expected !== Number(acc.balance)) {
+    const ledgerSum = sumMoney(events.map((e) => e.delta));
+    const expected = roundMoney((Number(acc.openingBalance) || 0) + ledgerSum);
+    if (!nearlyEqualMoney(expected, acc.balance)) {
       discrepancies.push({
         accountLocalId: acc.localId,
         storedBalance: Number(acc.balance),
         expectedBalance: expected,
-        diff: Number(acc.balance) - expected,
+        diff: roundMoney(Number(acc.balance) - expected),
       });
     }
   }

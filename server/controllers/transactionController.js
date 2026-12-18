@@ -2,6 +2,14 @@ const Transaction = require('../models/Transaction');
 const Account = require('../models/Account');
 const { applyAtomicTransaction, ConflictError } = require('../services/balanceLedgerService');
 const { parseProtocolVersion } = require('../middleware/ledgerWriteMode');
+const { isSafeMoney } = require('../services/money');
+
+// Phase 4D: a monetary amount must be a finite, non-negative, safe number. An
+// Infinity/NaN/absurd value is rejected at the boundary instead of being stored
+// and allowed to poison a balance.
+function isRejectedAmount(value) {
+  return !isSafeMoney(value) || Number(value) < 0;
+}
 
 // GET /api/transactions
 // Query: ?page=1&limit=50&type=expense&account=bKash&startDate=&endDate=&search=
@@ -46,6 +54,10 @@ const createTransaction = async (req, res) => {
       return res.status(400).json({ message: 'localId, type, amount, and date are required' });
     }
 
+    if (isRejectedAmount(amount)) {
+      return res.status(400).json({ message: 'amount must be a finite, non-negative number' });
+    }
+
     const { transaction, pendingReview } = await applyAtomicTransaction({
       userId: req.user._id,
       txData: req.body,
@@ -84,6 +96,10 @@ const updateTransaction = async (req, res) => {
     delete updates.userId; // never allow changing owner
     delete updates.expectedRevision;
     delete updates.revision;
+
+    if (updates.amount !== undefined && isRejectedAmount(updates.amount)) {
+      return res.status(400).json({ message: 'amount must be a finite, non-negative number' });
+    }
 
     const existing = await Transaction.findOne({ userId: req.user._id, localId });
     if (!existing) return res.status(404).json({ message: 'Transaction not found' });

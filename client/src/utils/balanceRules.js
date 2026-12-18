@@ -18,6 +18,8 @@
  *   - `quarantined`    — accepts no deltas; the server value is authoritative.
  */
 
+import { sumMoney, toMoney } from './money';
+
 export const BALANCE_MODES = ['snapshot', 'ledger_derived', 'quarantined'];
 
 const NON_LIQUID_TYPES = ['fdr', 'asset'];
@@ -30,12 +32,12 @@ const SERVER_OWNED_FIELDS = [
 const LEDGER_METADATA_FIELDS = ['balanceMode', 'openingBalance', 'ledgerCutoverAt', 'ledgerSeq'];
 
 /**
- * Coerce any stored balance to a finite number. Missing / non-numeric / NaN
- * values count as 0 so a single corrupt account cannot poison the summary.
+ * Coerce any stored balance to a finite number. Missing / non-numeric / NaN /
+ * non-finite values count as 0 so a single corrupt account cannot poison the
+ * summary. (Delegates to the canonical money coercion.)
  */
 export function toBalance(value) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : 0;
+  return toMoney(value);
 }
 
 /** Liquid capital accounts (everything except physical assets and fixed deposits). */
@@ -67,8 +69,10 @@ export function computeBalanceSummary(accounts) {
   const list = Array.isArray(accounts) ? accounts.filter(Boolean) : [];
   const liquidAccounts = list.filter(isLiquidAccount);
   const cashAccounts = liquidAccounts.filter(isCashAccount);
-  const liquidBalance = liquidAccounts.reduce((sum, a) => sum + toBalance(a.balance), 0);
-  const cashInHand = cashAccounts.reduce((sum, a) => sum + toBalance(a.balance), 0);
+  // Sum unrounded and round once, at the boundary, so many accounts cannot
+  // accumulate binary drift into the presented totals.
+  const liquidBalance = sumMoney(liquidAccounts.map((a) => a.balance));
+  const cashInHand = sumMoney(cashAccounts.map((a) => a.balance));
   return {
     liquidBalance,
     cashInHand,

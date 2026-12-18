@@ -1,4 +1,5 @@
 import { getExpenseDateKey, formatShortHumanDate } from './dateFilters';
+import { sumMoney } from './money';
 
 function escapeCsvCell(value) {
   const str = String(value ?? '');
@@ -43,7 +44,7 @@ export function exportExpensesToCSV(expenses, meta = {}) {
     ]),
   ];
 
-  const totalAmount = sorted.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+  const totalAmount = sumMoney(sorted.map((tx) => tx.amount));
   rows.push([]);
   rows.push(['TOTAL', `${sorted.length} entries`, meta.categoryLabel || 'All Categories', meta.rangeText || 'All Time', totalAmount.toFixed(2)]);
 
@@ -65,7 +66,7 @@ export function exportExpensesToCSV(expenses, meta = {}) {
  */
 export function exportExpensesToPDF(expenses, meta = {}) {
   const sorted = sortExpensesNewestFirst(expenses);
-  const totalAmount = sorted.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+  const totalAmount = sumMoney(sorted.map((tx) => tx.amount));
   const fmt = (n) => `৳${Number(n || 0).toLocaleString('en-IN')}`;
   const categories = Array.isArray(meta.categoryBreakdown) ? meta.categoryBreakdown : [];
 

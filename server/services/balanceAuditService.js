@@ -1,6 +1,7 @@
 const Account = require('../models/Account');
 const Transaction = require('../models/Transaction');
 const BalanceLedger = require('../models/BalanceLedger');
+const { roundMoney, sumMoney, nearlyEqualMoney } = require('./money');
 
 /**
  * Strictly read-only balance integrity audit for a user.
@@ -53,16 +54,19 @@ async function auditUserBalances(userId, deps = {}) {
     if (acc.balanceMode !== 'ledger_derived') continue;
 
     const evs = eventsByAccount.get(String(acc.localId)) || [];
-    const ledgerSum = evs.reduce((sum, e) => sum + (Number(e.delta) || 0), 0);
-    const expectedBalance = (Number(acc.openingBalance) || 0) + ledgerSum;
+    // The expected balance is `openingBalance + Σ(delta)`, summed unrounded and
+    // rounded once. Comparison tolerates sub-cent binary drift so a correct
+    // ledger is never reported as a discrepancy.
+    const ledgerSum = sumMoney(evs.map((e) => e.delta));
+    const expectedBalance = roundMoney((Number(acc.openingBalance) || 0) + ledgerSum);
 
-    if (expectedBalance !== Number(acc.balance)) {
+    if (!nearlyEqualMoney(expectedBalance, acc.balance)) {
       discrepancies.push({
         accountLocalId: acc.localId,
         name: acc.name,
         storedBalance: Number(acc.balance),
         expectedBalance,
-        diff: Number(acc.balance) - expectedBalance,
+        diff: roundMoney(Number(acc.balance) - expectedBalance),
       });
     }
   }

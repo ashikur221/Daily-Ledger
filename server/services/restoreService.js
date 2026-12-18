@@ -8,6 +8,7 @@ const UploadReceipt = require('../models/UploadReceipt');
 const LegacySnapshotWrite = require('../models/LegacySnapshotWrite');
 const PreRestoreSnapshot = require('../models/PreRestoreSnapshot');
 const { BACKUP_COLLECTIONS, buildBackupEnvelope, verifyBackupEnvelope } = require('./backupFormat');
+const { roundMoney, sumMoney, nearlyEqualMoney } = require('./money');
 
 /**
  * Phase 3B — Restore Data Integrity.
@@ -217,7 +218,8 @@ function validateReferences(envelope) {
 
 // Mirrors services/balanceAuditService: a ledger_derived account's balance is
 // `openingBalance + Σ(delta)`. A snapshot that fails this is internally
-// inconsistent and must never be applied.
+// inconsistent and must never be applied. The sum is unrounded and rounded once;
+// the comparison tolerates sub-cent binary drift.
 function validateReconciliation(envelope) {
   const byAccount = new Map();
   for (const ev of envelope.balanceLedger) {
@@ -229,14 +231,14 @@ function validateReconciliation(envelope) {
   for (const acc of envelope.accounts) {
     if (acc.balanceMode !== 'ledger_derived') continue;
     const events = byAccount.get(String(acc.localId)) || [];
-    const ledgerSum = events.reduce((sum, e) => sum + (Number(e.delta) || 0), 0);
-    const expected = (Number(acc.openingBalance) || 0) + ledgerSum;
-    if (expected !== Number(acc.balance)) {
+    const ledgerSum = sumMoney(events.map((e) => e.delta));
+    const expected = roundMoney((Number(acc.openingBalance) || 0) + ledgerSum);
+    if (!nearlyEqualMoney(expected, acc.balance)) {
       discrepancies.push({
         accountLocalId: acc.localId,
         storedBalance: Number(acc.balance),
         expectedBalance: expected,
-        diff: Number(acc.balance) - expected,
+        diff: roundMoney(Number(acc.balance) - expected),
       });
     }
   }
@@ -622,11 +624,13 @@ async function reconcileTouchedAccounts({ userId, session, models, outcome, touc
     if (account.balanceMode !== 'ledger_derived' || !touchedAccounts.has(key)) continue;
 
     const events = byAccount.get(key) || [];
-    const ledgerSum = events.reduce((sum, e) => sum + (Number(e.delta) || 0), 0);
-    const expectedBalance = (Number(account.openingBalance) || 0) + ledgerSum;
+    const ledgerSum = sumMoney(events.map((e) => e.delta));
+    const expectedBalance = roundMoney((Number(account.openingBalance) || 0) + ledgerSum);
     const expectedSeq = events.reduce((max, e) => Math.max(max, Number(e.seq) || 0), 0);
 
-    if (Number(account.balance) !== expectedBalance || Number(account.ledgerSeq || 0) !== expectedSeq) {
+    // Repair only a real discrepancy; sub-cent binary drift is inside tolerance
+    // and must not churn the record.
+    if (!nearlyEqualMoney(Number(account.balance), expectedBalance) || Number(account.ledgerSeq || 0) !== expectedSeq) {
       const from = { balance: Number(account.balance), ledgerSeq: Number(account.ledgerSeq || 0) };
       await models.accounts.updateOne(
         { userId, localId: account.localId },
