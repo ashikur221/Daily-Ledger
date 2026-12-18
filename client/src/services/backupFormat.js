@@ -46,6 +46,22 @@ export const BACKUP_COLLECTIONS = Object.freeze([
   'legacySnapshotWrites',
 ]);
 
+// Documented, always-excluded sensitive data. Listed in the envelope so a reader
+// can see exactly what a backup never contains. MUST match the server.
+export const EXCLUDED_COLLECTIONS = Object.freeze([
+  'users',
+  'users.passwordHash',
+  'users.sessions',
+  'users.refreshTokens',
+  'users.previousRefreshToken',
+  'users.refreshToken',
+  'users.inviteToken',
+  'vaultEncryptionKeys',
+]);
+
+export const EXCLUDED_NOTE =
+  'Credentials (passwords, sessions, refresh tokens, invite tokens) and vault encryption keys are never exported. Vault items are stored as client-side ciphertext only.';
+
 // Round-trip through JSON so the canonical form matches exactly what a consumer
 // reads from the downloaded file (Date -> ISO string, no `undefined`).
 function toPlain(value) {
@@ -134,4 +150,64 @@ export async function verifyBackupEnvelope(envelope) {
     }
   }
   return { valid: true };
+}
+
+// A unique per-export label. Cryptographically random when the platform exposes
+// `crypto.randomUUID` (browsers in a secure context, Node); otherwise a v4 built
+// from `crypto.getRandomValues`. It is a non-secret identifier, never a key.
+function newSnapshotId() {
+  const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') return cryptoObj.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') cryptoObj.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * Build the authoritative backup envelope, mirroring the server's
+ * `buildBackupEnvelope`. Same format/`schemaVersion`/`counts`/`excluded`/
+ * `manifest`, so an envelope produced here (online OR offline) is byte-
+ * verifiable by both the client mirror and the server contract.
+ *
+ * `exportedAt`/`snapshotId` are injectable for deterministic tests; in normal
+ * use they default to "now" and a fresh random id.
+ *
+ * @param {{ source?: string, userId?: unknown, userEmail?: string|null, data?: object, exportedAt?: string, snapshotId?: string }} input
+ * @returns {Promise<object>} the envelope (with a freshly computed checksum)
+ */
+export async function buildBackupEnvelope({ source, userId, userEmail, data, exportedAt, snapshotId } = {}) {
+  const normalized = {};
+  const counts = {};
+  for (const collection of BACKUP_COLLECTIONS) {
+    const rows = data && Array.isArray(data[collection]) ? data[collection] : [];
+    normalized[collection] = rows;
+    counts[collection] = rows.length;
+  }
+
+  const envelope = {
+    format: BACKUP_FORMAT,
+    schemaVersion: BACKUP_SCHEMA_VERSION,
+    snapshotId: snapshotId || newSnapshotId(),
+    exportedAt: exportedAt || new Date().toISOString(),
+    source: source || 'local',
+    userId: userId === null || userId === undefined ? null : String(userId),
+    userEmail: userEmail || null,
+    counts,
+    excluded: { collections: [...EXCLUDED_COLLECTIONS], note: EXCLUDED_NOTE },
+    manifest: {
+      algorithm: CHECKSUM_ALGORITHM,
+      canonicalization: CANONICALIZATION,
+      checksum: '',
+    },
+    // Data arrays are top-level so the legacy import (`req.body.transactions`)
+    // keeps working; collections without a local table remain empty arrays.
+    ...normalized,
+  };
+
+  envelope.manifest.checksum = await computeChecksum(envelope);
+  return envelope;
 }

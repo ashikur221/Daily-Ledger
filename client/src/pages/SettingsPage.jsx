@@ -7,7 +7,19 @@ import { useConfirm } from '../context/ConfirmContext';
 import api from '../services/api';
 import { syncTwoWay, flushSyncQueue, getActiveUserId } from '../services/syncService';
 import { restoreLocalBackup } from '../services/localRestoreService';
+import { buildLocalBackupEnvelope, LocalExportError } from '../services/localExportService';
 import ParkedWritesPanel from '../components/ParkedWritesPanel';
+
+// Trigger a client-side file download of a JSON object — no server round trip.
+function downloadJson(payload, filename) {
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 export default function SettingsPage() {
   const { user, logout, isOnline, refreshPendingCount } = useAuth();
@@ -44,21 +56,29 @@ export default function SettingsPage() {
   const handleExport = async () => {
     setExportLoading(true);
     try {
-      // The server export is the authoritative, complete, checksummed snapshot
-      // (see server/services/backupFormat.js for the format contract). The client
-      // no longer builds its own divergent `version: '3.0'` payload.
-      const { data } = await api.get('/backup/export');
+      const filename = `daily-ledger-backup-${new Date().toISOString().slice(0, 10)}.json`;
 
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `daily-ledger-backup-${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      toast.success('Verified backup downloaded successfully!');
+      if (isOnline) {
+        // The server export is the authoritative, complete, checksummed snapshot
+        // (see server/services/backupFormat.js for the format contract). The
+        // client no longer builds its own divergent `version: '3.0'` payload.
+        const { data } = await api.get('/backup/export');
+        downloadJson(data, filename);
+        toast.success('Verified cloud backup downloaded successfully!');
+      } else {
+        // Offline: build the SAME authoritative envelope from the local
+        // IndexedDB store (the Phase 3C client format mirror), scoped strictly
+        // to the active user and verified with the same checksum contract before
+        // it is handed to the user. No server connection is required.
+        const envelope = await buildLocalBackupEnvelope({ userId: getActiveUserId(), userEmail: user?.email });
+        downloadJson(envelope, filename);
+        toast.success('Offline backup downloaded from this device.');
+      }
     } catch (err) {
-      toast.error('Export failed: ' + (err.response?.data?.message || err.message));
+      const details = err.response?.data?.details || err.details;
+      const reason = details?.reason || (err instanceof LocalExportError ? err.code : undefined);
+      const suffix = reason ? ` (${reason})` : '';
+      toast.error('Export failed: ' + (err.response?.data?.message || err.message) + suffix);
     } finally {
       setExportLoading(false);
     }
@@ -435,13 +455,13 @@ export default function SettingsPage() {
           Cloud Data Backup & Restore
         </h2>
         <p style={{ fontSize: '0.82rem', color: '#94a3b8', marginTop: '6px', lineHeight: 1.5 }}>
-          Export a complete, verified JSON copy of all your transactions, accounts, loans and balance-ledger records to keep safely outside your browser. Backups are not encrypted — store the downloaded file securely.
+          Export a complete, verified JSON copy of all your transactions, accounts, loans and balance-ledger records to keep safely outside your browser. Works online (from the cloud) or offline (from this device's local store). Backups are not encrypted — store the downloaded file securely.
         </p>
 
         <div style={{ marginTop: '16px', display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
           <button
             onClick={handleExport}
-            disabled={exportLoading || !isOnline}
+            disabled={exportLoading}
             className="secondary"
             style={{
               height: '44px',
@@ -449,13 +469,13 @@ export default function SettingsPage() {
               borderRadius: '10px',
               fontWeight: 600,
               fontSize: '0.88rem',
-              cursor: isOnline ? 'pointer' : 'not-allowed',
+              cursor: exportLoading ? 'not-allowed' : 'pointer',
               display: 'inline-flex',
               alignItems: 'center',
               gap: '8px',
             }}
           >
-            {exportLoading ? 'Exporting...' : '⬇ Export Full Backup (JSON)'}
+            {exportLoading ? 'Exporting...' : isOnline ? '⬇ Export Full Backup (JSON)' : '⬇ Export Offline Backup (JSON)'}
           </button>
         </div>
 
