@@ -45,7 +45,9 @@ test('syncService.js pullDeltaChanges scopes by activeUserId and fences stale re
   const src = fs.readFileSync(path.join(CLIENT_SRC, 'services/syncService.js'), 'utf8');
   assert.match(src, /db\.transactions\.where\('userId'\)\.equals\(myUserId\)\.count\(\)/);
   assert.match(src, /await db\.transactions\.put\(\{ \.\.\.t, userId: myUserId/);
-  assert.match(src, /await db\.accounts\.put\(\{ \.\.\.a, userId: myUserId/);
+  // Phase 4B: the account merge is layered over the existing local record so
+  // server-owned fields omitted by the pull payload are preserved.
+  assert.match(src, /await db\.accounts\.put\(\{ \.\.\.existingAcc, \.\.\.a, userId: myUserId/);
 });
 
 test('DashboardPage, accountService, AiPage, ReportsPage, budgetNotificationService use getScopedRecords', () => {

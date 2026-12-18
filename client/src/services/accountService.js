@@ -2,6 +2,7 @@ import { v4 as uuidv4 } from 'uuid';
 import db, { getScopedRecords } from '../db/localDb';
 import { queueSync, getActiveUserId } from './syncService';
 import { stampOwnership, preserveOwnership } from '../db/userScope';
+import { isServerDerivedAccount } from '../utils/balanceRules';
 
 /**
  * Fetch all active accounts from local Dexie database for the active user
@@ -38,6 +39,15 @@ export async function adjustAccountBalance(accountName, delta, defaultType = 'ba
     const now = new Date();
 
     if (existing) {
+      // Phase 4B: a ledger_derived / quarantined account's balance is owned by
+      // the server ledger. A client-written balance would be refused by the
+      // server and must never be trusted locally, so no local balance is
+      // written or queued; the authoritative value is applied by reconciliation
+      // after sync.
+      if (isServerDerivedAccount(existing)) {
+        return existing;
+      }
+
       const newBal = (Number(existing.balance) || 0) + numDelta;
       updatedAccount = preserveOwnership({
         ...existing,

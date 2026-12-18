@@ -1,5 +1,6 @@
 import db from '../db/localDb';
 import api from './api';
+import { mergeServerAccountRecord } from '../utils/balanceRules';
 
 const LAST_SYNC_KEY = 'daily_ledger_last_sync_time';
 
@@ -339,8 +340,11 @@ export const pullDeltaChanges = async (forceFull = false) => {
         const inQueue = await db.syncQueue.where({ userId: myUserId, entity: 'accounts', localId: a.localId }).first();
         if (!inQueue) {
           // C3: same revision-preservation rule as transactions above.
+          // Phase 4B: merge over the existing local record so the server-owned
+          // fields the pull payload omits (balanceMode/openingBalance/ledgerSeq/
+          // ledgerCutoverAt) are preserved rather than wiped.
           const existingAcc = await db.accounts.get(a.localId);
-          await db.accounts.put({ ...a, userId: myUserId, baseRevision: a.revision ?? existingAcc?.baseRevision ?? 1 });
+          await db.accounts.put({ ...existingAcc, ...a, userId: myUserId, baseRevision: a.revision ?? existingAcc?.baseRevision ?? 1 });
           pulledCount++;
         }
       }
@@ -370,6 +374,70 @@ export const pullDeltaChanges = async (forceFull = false) => {
 };
 
 /**
+ * Phase 4B — reconcile local account snapshots against the authoritative server.
+ *
+ * Account balances can go stale locally: the pull delta skips any account with a
+ * queued local write, and the server's `updatedAt` for that account does not
+ * advance, so a later pull never returns it. This pass fetches the authoritative
+ * `/accounts` list and merges it back with `mergeServerAccountRecord`, which:
+ *   - corrects a stale snapshot balance (no queued write), and
+ *   - adopts the server-ledger balance for a ledger_derived/quarantined account
+ *     even while a local write is queued (a client balance is never trusted),
+ *   - while never clobbering an unpushed local edit, a tombstone, or ownership.
+ * Accounts whose (already authoritative) write is still queued are reported as
+ * deferred and reconciled on a later pass once the queue drains.
+ */
+export const reconcileServerAccounts = async () => {
+  const myUserId = getActiveUserId();
+  const myEpoch = getSyncEpoch();
+  if (!myUserId) return { reconciled: 0, deferred: 0 };
+
+  let data;
+  try {
+    ({ data } = await api.get('/accounts'));
+  } catch (err) {
+    return { reconciled: 0, deferred: 0, error: err };
+  }
+  if (myEpoch !== getSyncEpoch() || myUserId !== getActiveUserId()) {
+    return { reconciled: 0, deferred: 0, aborted: true };
+  }
+
+  const serverAccounts = Array.isArray(data?.accounts) ? data.accounts : [];
+  let reconciled = 0;
+  let deferred = 0;
+
+  for (const serverAccount of serverAccounts) {
+    if (!serverAccount?.localId) continue;
+    const queued = await db.syncQueue
+      .where({ userId: myUserId, entity: 'accounts', localId: serverAccount.localId })
+      .first();
+    const local = await db.accounts.get(serverAccount.localId);
+
+    if (!local) {
+      // A server-only account (created on another device) — adopt it as-is.
+      await db.accounts.put({
+        ...serverAccount,
+        userId: myUserId,
+        synced: true,
+        isDeleted: serverAccount.isDeleted ? 1 : 0,
+      });
+      reconciled += 1;
+      continue;
+    }
+
+    const merged = mergeServerAccountRecord(local, serverAccount, { hasQueuedWrite: Boolean(queued) });
+    await db.accounts.put({ ...merged, userId: local.userId, localId: local.localId });
+    if (queued) deferred += 1;
+    else reconciled += 1;
+  }
+
+  if (reconciled > 0) {
+    window.dispatchEvent(new CustomEvent('daily_ledger:data_updated', { detail: { reconciled } }));
+  }
+  return { reconciled, deferred };
+};
+
+/**
  * 3. COMPLETE TWO-WAY SYNC: Push local changes first, then pull remote deltas
  * @param {boolean} forceFull - When true, forces complete download of all records from cloud
  */
@@ -378,9 +446,12 @@ export const syncTwoWay = async (forceFull = false) => {
   const pushRes = await flushSyncQueue();
   // Pull downstream
   const pullRes = await pullDeltaChanges(forceFull);
+  // Phase 4B: reconcile any account snapshots the pull left stale (e.g. skipped
+  // because of a queued local write) against the authoritative server balances.
+  const reconcileRes = await reconcileServerAccounts();
 
   // Trigger custom window event so open pages can refresh data automatically
-  if (pullRes.pulled > 0) {
+  if (pullRes.pulled > 0 || reconcileRes.reconciled > 0) {
     window.dispatchEvent(new CustomEvent('daily_ledger:data_updated', { detail: pullRes }));
   }
 
@@ -391,6 +462,7 @@ export const syncTwoWay = async (forceFull = false) => {
     conflicts: pushRes.conflicts ?? 0,
     pendingReview: pushRes.pendingReview ?? 0,
     needsAttention: pushRes.needsAttention ?? 0,
+    reconciled: reconcileRes.reconciled ?? 0,
   };
 };
 

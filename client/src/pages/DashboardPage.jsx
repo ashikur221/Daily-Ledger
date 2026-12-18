@@ -14,6 +14,7 @@ import { adjustAccountBalance, getAllAccounts } from '../services/accountService
 import api from '../services/api';
 import { markStartup } from '../utils/startupPerf';
 import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
+import { computeBalanceSummary } from '../utils/balanceRules';
 
 export default function DashboardPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -84,24 +85,16 @@ export default function DashboardPage() {
   };
 
   const calculateMetrics = (txs, targetDate, accountsList = []) => {
-    // Everyday Tk in (deposits / allowances) vs Everyday expenses (excluding bank transfers/bank balance)
+    // Everyday expenses (excluding bank transfers/bank balance) drive the
+    // "all recorded expenses" / "recorded days" tiles only.
     const everydayExpenses = txs.filter((t) => t.type === 'expense' && t.category !== 'Banking');
-    const everydayDeposits = txs.filter((t) => t.type === 'income' && t.category !== 'Banking');
 
     const totalExpenseAmount = everydayExpenses.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-    const totalDepositAmount = everydayDeposits.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
 
-    // Liquid balance from registered accounts (Bank, MFS, Cash)
-    const liquidAccs = accountsList.filter((a) => a.type !== 'fdr' && a.type !== 'asset');
-    const accountsTotal = liquidAccs.reduce((sum, a) => sum + (Number(a.balance) || 0), 0);
-
-    // Cash in Hand: accounts of type 'cash' or name containing 'cash'
-    const cashAccs = accountsList.filter((a) => a.type === 'cash' || /cash/i.test(a.name));
-    const cashTotal = cashAccs.reduce((sum, a) => sum + (Number(a.balance) || 0), 0);
-
-    // If user has set up accounts, use the real liquid accounts total; otherwise fallback to deposits - expenses
-    const trueLiquidBalance = liquidAccs.length > 0 ? accountsTotal : Math.max(0, totalDepositAmount - totalExpenseAmount);
-    const cashInHand = cashAccs.length > 0 ? cashTotal : (accountsList.length === 0 ? trueLiquidBalance : 0);
+    // Phase 4B: Cash in Hand and Liquid Balance are the authoritative balances
+    // of the registered accounts. They are NEVER inferred from total income
+    // minus total expenses, and a missing Cash/Money-Bag account yields 0.
+    const { liquidBalance, cashInHand } = computeBalanceSummary(accountsList);
 
     // Days with expense records count
     const uniqueDays = new Set(
@@ -124,12 +117,12 @@ export default function DashboardPage() {
     const selectedTotal = selectedEntries.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
 
     setStats({
-      balance: trueLiquidBalance,
+      balance: liquidBalance,
       cashInHand,
       todayTotal,
       allExpenses: totalExpenseAmount,
       recordedDays: uniqueDays.size,
-      remaining: trueLiquidBalance,
+      remaining: liquidBalance,
     });
     setDayEntries(selectedEntries);
     setDayTotal(selectedTotal);
