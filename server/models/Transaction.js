@@ -25,6 +25,14 @@ const transactionSchema = new mongoose.Schema(
       required: true,
       min: 0,
     },
+    // Optional transfer fee (e.g. a bKash cash-out fee). Persisted so the source
+    // account's ledger debit includes the fee exactly once. 0 for non-transfers
+    // and for legacy records (default keeps historical transactions unchanged).
+    fee: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     category: {
       type: String,
       trim: true,

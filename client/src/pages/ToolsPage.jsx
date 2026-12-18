@@ -122,6 +122,7 @@ export default function ToolsPage() {
         type: t.data?.type || 'owe',
         amount: Number(t.data?.amount) || 0,
         account: t.data?.account || '',
+        accountLocalId: t.data?.accountLocalId || null,
         date: t.data?.date || '',
         note: t.data?.note || '',
         raw: t,
@@ -438,6 +439,11 @@ export default function ToolsPage() {
       const now = new Date();
       const repayLocalId = uuidv4();
       const chosenAcc = (repayForm.account || '').trim();
+      // Phase 4C: resolve the stable account localId so a later reversal survives a rename.
+      const chosenAccId =
+        (availableAccounts || []).find(
+          (a) => String(a.name || '').toLowerCase() === chosenAcc.toLowerCase()
+        )?.localId ?? null;
       const repayRecord = stampOwnership({
         localId: repayLocalId,
         toolType: 'repayment',
@@ -447,6 +453,7 @@ export default function ToolsPage() {
           type: targetDebt.type,
           amount: num,
           account: chosenAcc,
+          accountLocalId: chosenAccId,
           date: repayForm.date,
           note: repayForm.note.trim(),
         },
@@ -461,10 +468,10 @@ export default function ToolsPage() {
       if (chosenAcc) {
         if (targetDebt.type === 'owe') {
           // They owe me, so I received money into my account
-          await adjustAccountBalance(chosenAcc, num);
+          await adjustAccountBalance(chosenAcc, num, 'bank', { accountLocalId: chosenAccId });
         } else {
           // I owe them, so I paid money from my account
-          await adjustAccountBalance(chosenAcc, -num);
+          await adjustAccountBalance(chosenAcc, -num, 'bank', { accountLocalId: chosenAccId });
         }
       }
 
@@ -523,15 +530,17 @@ export default function ToolsPage() {
       await db.tools.put(updatedRepay);
       await queueSync('tools', repayment.localId);
 
-      // Revert account adjustment if any
+      // Revert account adjustment if any — Phase 4C: revert by stable localId and
+      // never auto-create a phantom account if the account was renamed/deleted.
       const repAcc = repayment.account || repayment.raw?.data?.account;
+      const repAccId = repayment.accountLocalId || repayment.raw?.data?.accountLocalId || null;
       if (repAcc) {
         if (repayment.type === 'owe') {
           // Revert previous receipt (-num)
-          await adjustAccountBalance(repAcc, -Number(repayment.amount));
+          await adjustAccountBalance(repAcc, -Number(repayment.amount), 'bank', { accountLocalId: repAccId, allowCreate: false });
         } else {
           // Revert previous payment (+num)
-          await adjustAccountBalance(repAcc, Number(repayment.amount));
+          await adjustAccountBalance(repAcc, Number(repayment.amount), 'bank', { accountLocalId: repAccId, allowCreate: false });
         }
       }
 

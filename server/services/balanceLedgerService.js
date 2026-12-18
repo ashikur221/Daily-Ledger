@@ -21,6 +21,7 @@ function isSameFinancialPayload(existing, incoming) {
   return (
     existing.type === incoming.type &&
     Number(existing.amount) === Number(incoming.amount) &&
+    Number(existing.fee || 0) === Number(incoming.fee || 0) &&
     String(existing.account || '') === String(incoming.account || '') &&
     String(existing.toAccount || '') === String(incoming.toAccount || '') &&
     (existing.accountLocalId || null) === (incoming.accountLocalId || null) &&
@@ -43,8 +44,16 @@ function computeTxEffects(tx) {
   }
   if (tx.type === 'transfer') {
     const effects = [];
+    const fee = Math.max(0, Number(tx.fee) || 0);
     if (tx.accountLocalId || tx.account) {
       effects.push({ accountRef: tx.accountLocalId || tx.account, eventType: 'transfer_debit', delta: -amount });
+      // The transfer fee is a cost borne by the source account. It is recorded as
+      // its own `fee` event so the source ledger balance includes it exactly once
+      // (idempotent per revision, and reversed cleanly on edit/delete) while the
+      // destination credit stays exactly `amount`.
+      if (fee > 0) {
+        effects.push({ accountRef: tx.accountLocalId || tx.account, eventType: 'fee', delta: -fee });
+      }
     }
     if (tx.toAccountLocalId || tx.toAccount) {
       effects.push({ accountRef: tx.toAccountLocalId || tx.toAccount, eventType: 'transfer_credit', delta: amount });
@@ -59,16 +68,22 @@ async function resolveAccount({ userId, accountRef, session, AccountModel = Acco
   const trimmed = String(accountRef).trim();
   if (!trimmed) return null;
 
-  let acc = await AccountModel.findOne({ userId, localId: trimmed, isDeleted: false }).session(session);
-  if (acc) return acc;
+  // Prefer the stable account localId — a name is not a durable reference and
+  // may have been renamed, reused, or duplicated.
+  const byId = await AccountModel.findOne({ userId, localId: trimmed, isDeleted: false }).session(session);
+  if (byId) return byId;
 
   const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  acc = await AccountModel.findOne({
+  const byName = await AccountModel.find({
     userId,
     name: new RegExp(`^${escaped}$`, 'i'),
     isDeleted: false,
   }).session(session);
-  return acc;
+  // A name-only reference is accepted ONLY when it is unambiguous. If several
+  // accounts share the name, guessing would post the balance effect to the wrong
+  // account, so the reference is rejected (null) rather than resolved.
+  if (Array.isArray(byName) && byName.length === 1) return byName[0];
+  return null;
 }
 
 /**
@@ -146,6 +161,7 @@ async function applyAtomicTransaction({
       const draftEffects = computeTxEffects({
         type: txData.type ?? existing?.type,
         amount: txData.amount ?? existing?.amount,
+        fee: txData.fee ?? existing?.fee,
         account: txData.account ?? existing?.account,
         toAccount: txData.toAccount ?? existing?.toAccount,
         accountLocalId: txData.accountLocalId ?? existing?.accountLocalId,
@@ -224,6 +240,7 @@ async function applyAtomicTransaction({
           $set: {
             type: txData.type ?? existing?.type,
             amount: txData.amount ?? existing?.amount,
+            fee: txData.fee ?? existing?.fee ?? 0,
             category: txData.category ?? existing?.category ?? '',
             account: txData.account ?? existing?.account ?? '',
             toAccount: txData.toAccount ?? existing?.toAccount ?? '',

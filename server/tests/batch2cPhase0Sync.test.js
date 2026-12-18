@@ -38,17 +38,24 @@ function makeLedgerHarness({ accounts = [], transactions = [] } = {}) {
   const clone = (o) => JSON.parse(JSON.stringify(o));
   const wrap = (res) => ({ session: async () => res });
 
+  const matchingAccounts = (q) =>
+    state.accounts.filter((a) => {
+      if (String(a.userId) !== String(q.userId)) return false;
+      if (q.isDeleted !== undefined && a.isDeleted !== q.isDeleted) return false;
+      if (q.localId !== undefined) return a.localId === q.localId;
+      if (q.name instanceof RegExp) return q.name.test(a.name);
+      return false;
+    });
+
   const AccountModel = {
     findOne: (q) => {
-      const hit = state.accounts.find((a) => {
-        if (String(a.userId) !== String(q.userId)) return false;
-        if (q.isDeleted !== undefined && a.isDeleted !== q.isDeleted) return false;
-        if (q.localId !== undefined) return a.localId === q.localId;
-        if (q.name instanceof RegExp) return q.name.test(a.name);
-        return false;
-      });
-      return wrap(hit || null);
+      const hit = matchingAccounts(q);
+      return wrap(hit[0] || null);
     },
+    // Phase 4C: resolveAccount prefers the stable localId and resolves a
+    // name-only reference ONLY when it is unambiguous, so it queries the full
+    // match set with `find`.
+    find: (q) => wrap(matchingAccounts(q)),
     updateOne: async (q, upd) => {
       const acc = state.accounts.find((a) => String(a._id) === String(q._id));
       if (!acc) return { modifiedCount: 0 };

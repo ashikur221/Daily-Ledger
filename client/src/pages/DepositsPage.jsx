@@ -258,6 +258,12 @@ export default function DepositsPage() {
     setIsSubmitting(true);
     try {
       const chosenAcc = (incomeForm.account || 'Cash in Hand').trim();
+      // Phase 4C: stamp the stable account localId so later references (and the
+      // reversal) never depend on a rename-prone name.
+      const chosenAccId =
+        (availableAccounts || []).find(
+          (a) => String(a.name || '').toLowerCase() === chosenAcc.toLowerCase()
+        )?.localId ?? null;
 
       if (editingTx) {
         // Update existing deposit (C1: preserve the original owner)
@@ -265,6 +271,7 @@ export default function DepositsPage() {
           ...editingTx,
           amount: numAmount,
           account: chosenAcc,
+          accountLocalId: chosenAccId,
           note: incomeForm.source.trim(),
           date: new Date(incomeForm.date),
           synced: false,
@@ -274,9 +281,13 @@ export default function DepositsPage() {
         await db.transactions.put(updated);
         await queueSync('transactions', updated.localId, 'update', updated);
 
-        // Balance reconciliation
-        await adjustAccountBalance(editingTx.account || 'Cash in Hand', -Number(editingTx.amount));
-        await adjustAccountBalance(chosenAcc, numAmount);
+        // Balance reconciliation — revert by stable localId; never auto-create a
+        // phantom account if the original account was renamed or deleted.
+        await adjustAccountBalance(editingTx.account || 'Cash in Hand', -Number(editingTx.amount), 'bank', {
+          accountLocalId: editingTx.accountLocalId,
+          allowCreate: false,
+        });
+        await adjustAccountBalance(chosenAcc, numAmount, 'bank', { accountLocalId: chosenAccId });
 
         refreshPendingCount();
 
@@ -292,6 +303,7 @@ export default function DepositsPage() {
           amount: numAmount,
           category: 'Income',
           account: chosenAcc,
+          accountLocalId: chosenAccId,
           date: new Date(incomeForm.date),
           note: incomeForm.source.trim(),
           synced: false,
@@ -303,7 +315,7 @@ export default function DepositsPage() {
         await queueSync('transactions', newRecord.localId, 'create', newRecord);
 
         // Credit to the chosen account balance
-        await adjustAccountBalance(chosenAcc, numAmount);
+        await adjustAccountBalance(chosenAcc, numAmount, 'bank', { accountLocalId: chosenAccId });
 
         refreshPendingCount();
 
@@ -335,8 +347,11 @@ export default function DepositsPage() {
       await db.transactions.put(updated);
       await queueSync('transactions', tx.localId, 'delete', { localId: tx.localId });
 
-      // Revert account addition
-      await adjustAccountBalance(tx.account || 'Cash in Hand', -Number(tx.amount));
+      // Revert account addition — stable localId, never a phantom account.
+      await adjustAccountBalance(tx.account || 'Cash in Hand', -Number(tx.amount), 'bank', {
+        accountLocalId: tx.accountLocalId,
+        allowCreate: false,
+      });
 
       refreshPendingCount();
 

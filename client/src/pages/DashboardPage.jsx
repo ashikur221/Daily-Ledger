@@ -207,6 +207,11 @@ export default function DashboardPage() {
 
     const localId = editingTx?.localId || uuidv4();
     const chosenAcc = (expenseForm.account || 'Cash in Hand').trim();
+    // Phase 4C: stamp the stable account localId so later references survive renames.
+    const chosenAccId =
+      (availableAccounts || []).find(
+        (a) => String(a.name || '').toLowerCase() === chosenAcc.toLowerCase()
+      )?.localId ?? null;
     // Stamp ownership on create; preserve the original owner on update (C1).
     const baseTx = {
       localId,
@@ -214,6 +219,7 @@ export default function DashboardPage() {
       amount: numAmount,
       category: expenseForm.category || 'General',
       account: chosenAcc,
+      accountLocalId: chosenAccId,
       date: new Date(expenseForm.date),
       note: expenseForm.title.trim(),
       synced: false,
@@ -235,9 +241,13 @@ export default function DashboardPage() {
 
       // Reconcile balance
       if (editingTx) {
-        await adjustAccountBalance(editingTx.account || 'Cash in Hand', Number(editingTx.amount));
+        // Phase 4C: revert by stable localId; never auto-create a phantom account.
+        await adjustAccountBalance(editingTx.account || 'Cash in Hand', Number(editingTx.amount), 'bank', {
+          accountLocalId: editingTx.accountLocalId,
+          allowCreate: false,
+        });
       }
-      await adjustAccountBalance(chosenAcc, -numAmount);
+      await adjustAccountBalance(chosenAcc, -numAmount, 'bank', { accountLocalId: chosenAccId });
 
       // C7: updates are pushed ONLY through the revision-protected sync queue
       // (queueSync above). There is intentionally no direct PUT here — a stale
@@ -294,7 +304,11 @@ export default function DashboardPage() {
     await queueSync('transactions', entry.localId);
 
     // Revert account deduction so money returns to account balance
-    await adjustAccountBalance(entry.account || 'Cash in Hand', Number(entry.amount));
+    // Phase 4C: revert by stable localId; never spawn a phantom account.
+    await adjustAccountBalance(entry.account || 'Cash in Hand', Number(entry.amount), 'bank', {
+      accountLocalId: entry.accountLocalId,
+      allowCreate: false,
+    });
 
     // C7: deletes are pushed ONLY through the revision-protected sync queue
     // (queueSync above) which sends the protocol version + expectedRevision and
