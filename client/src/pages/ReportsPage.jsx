@@ -6,6 +6,7 @@ import { getActiveUserId } from '../services/syncService';
 import { queueSync } from '../services/syncService';
 import { preserveOwnership } from '../db/userScope';
 import { useToast } from '../context/ToastContext';
+import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
 
 const INSIGHT_CATEGORIES = [
   'Food & drinks',
@@ -125,7 +126,7 @@ export default function ReportsPage() {
   const daysMap = useMemo(() => {
     const map = {};
     expenses.forEach((e) => {
-      const d = e.date ? new Date(e.date).toISOString().split('T')[0] : '';
+      const d = e.date ? getExpenseDateKey(e.date) : '';
       if (d) {
         map[d] = (map[d] || 0) + (Number(e.amount) || 0);
       }
@@ -149,18 +150,17 @@ export default function ReportsPage() {
   }, [daysMap]);
 
   const { currentMonthLabel, currentMonthSpend, previousMonthLabel, previousMonthSpend } = useMemo(() => {
-    const todayISO = new Date().toISOString().split('T')[0];
-    const curMonthKey = todayISO.slice(0, 7);
+    const curMonthKey = localTodayKey().slice(0, 7);
     const curDateObj = new Date(`${curMonthKey}-15T12:00:00`);
     const prevDateObj = new Date(curDateObj.getFullYear(), curDateObj.getMonth() - 1, 15, 12, 0, 0);
     const prevMonthKey = `${prevDateObj.getFullYear()}-${String(prevDateObj.getMonth() + 1).padStart(2, '0')}`;
 
     const curSpend = expenses
-      .filter((e) => e.date && new Date(e.date).toISOString().slice(0, 7) === curMonthKey)
+      .filter((e) => e.date && getExpenseDateKey(e.date).slice(0, 7) === curMonthKey)
       .reduce((s, e) => s + (Number(e.amount) || 0), 0);
 
     const prevSpend = expenses
-      .filter((e) => e.date && new Date(e.date).toISOString().slice(0, 7) === prevMonthKey)
+      .filter((e) => e.date && getExpenseDateKey(e.date).slice(0, 7) === prevMonthKey)
       .reduce((s, e) => s + (Number(e.amount) || 0), 0);
 
     return {
@@ -530,7 +530,7 @@ export default function ReportsPage() {
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ fontWeight: 500, color: '#e2e8f0' }}>{e.note || e.title}</div>
                     <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
-                      {e.date ? new Date(e.date).toISOString().split('T')[0] : 'No date'} · {fmt(e.amount)}
+                      {e.date ? getExpenseDateKey(e.date) : 'No date'} · {fmt(e.amount)}
                     </div>
                   </div>
                   <select

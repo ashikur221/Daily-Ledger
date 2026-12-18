@@ -24,6 +24,7 @@ import { adjustAccountBalance, getAllAccounts } from '../services/accountService
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
+import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
 
 export default function DepositsPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -40,7 +41,7 @@ export default function DepositsPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Form State
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = localTodayKey();
   const [incomeForm, setIncomeForm] = useState({
     date: todayStr,
     source: '',
@@ -107,7 +108,7 @@ export default function DepositsPage() {
   const filteredDeposits = useMemo(() => {
     if (!selectedDate) return depositsList;
     return depositsList.filter(
-      (t) => new Date(t.date).toISOString().split('T')[0] === selectedDate
+      (t) => getExpenseDateKey(t.date) === selectedDate
     );
   }, [depositsList, selectedDate]);
 
@@ -147,7 +148,7 @@ export default function DepositsPage() {
   const groupedDeposits = useMemo(() => {
     const groups = {};
     filteredDeposits.forEach((tx) => {
-      const dateKey = new Date(tx.date).toISOString().split('T')[0];
+      const dateKey = getExpenseDateKey(tx.date);
       if (!groups[dateKey]) {
         groups[dateKey] = {
           date: dateKey,
@@ -234,7 +235,7 @@ export default function DepositsPage() {
   const handleStartEdit = (tx) => {
     setEditingTx(tx);
     setIncomeForm({
-      date: tx.date ? new Date(tx.date).toISOString().split('T')[0] : todayStr,
+      date: getExpenseDateKey(tx.date) || todayStr,
       source: tx.note ? tx.note.replace(/^From\s+/i, '') : '',
       amount: String(tx.amount || ''),
       account: tx.account || 'Cash in Hand',

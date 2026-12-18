@@ -28,6 +28,91 @@ export function addDaysLocal(date, days) {
 }
 
 /**
+ * Resolve the runtime's IANA timezone. Falls back to 'UTC' when the engine
+ * cannot report or accept a zone (older engines / locked-down environments).
+ */
+export function resolveUserTimeZone() {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (isValidTimeZone(tz)) return tz;
+  } catch {
+    /* ignore — fall through to UTC */
+  }
+  return 'UTC';
+}
+
+/**
+ * True when `timezone` is a string the runtime accepts as an IANA zone.
+ */
+export function isValidTimeZone(timezone) {
+  if (typeof timezone !== 'string' || !timezone.trim()) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function formatDayKey(date, timezone) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const get = (type) => parts.find((p) => p.type === type)?.value;
+  const y = get('year');
+  const m = get('month');
+  const d = get('day');
+  if (!y || !m || !d) return '';
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Pure, timezone-aware calendar-day key (YYYY-MM-DD) for an instant.
+ *
+ * @param {Date|string|number} date
+ * @param {string} [timezone] IANA zone; defaults to the user's local zone,
+ *   falling back to UTC when unavailable.
+ * @returns {string} 'YYYY-MM-DD', or '' for an invalid/empty date. Never throws.
+ */
+export function localDayKey(date, timezone) {
+  if (date === null || date === undefined || date === '') return '';
+  const d = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(d.getTime())) return '';
+  const tz = isValidTimeZone(timezone) ? timezone : resolveUserTimeZone();
+  try {
+    return formatDayKey(d, tz);
+  } catch {
+    return toLocalDateKey(d);
+  }
+}
+
+/** Calendar-day key for "now" in the given timezone (default: user's local zone). */
+export function localTodayKey(timezone) {
+  return localDayKey(new Date(), timezone);
+}
+
+/**
+ * Calendar-day key offset by whole days from "today", computed on the calendar
+ * (not by subtracting milliseconds) so DST transitions cannot shift the day.
+ */
+export function localDayOffsetKey(offsetDays = 0, timezone) {
+  const base = localTodayKey(timezone);
+  if (!base) return '';
+  const days = Number(offsetDays);
+  if (!Number.isFinite(days) || days === 0) return base;
+  const [y, m, d] = base.split('-').map(Number);
+  const shifted = new Date(Date.UTC(y, m - 1, d));
+  shifted.setUTCDate(shifted.getUTCDate() + Math.trunc(days));
+  const yy = shifted.getUTCFullYear();
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+/**
  * Extracts a canonical YYYY-MM-DD calendar date key from a stored transaction date.
  * - Bare YYYY-MM-DD strings stay untouched.
  * - UTC-midnight ISO strings (created via `new Date('YYYY-MM-DD')`) keep their UTC calendar date
@@ -54,7 +139,7 @@ export function getExpenseDateKey(rawDate) {
   ) {
     return d.toISOString().slice(0, 10);
   }
-  return toLocalDateKey(d);
+  return localDayKey(d);
 }
 
 export function formatShortHumanDate(dateKey) {

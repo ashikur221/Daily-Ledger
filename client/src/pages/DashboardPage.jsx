@@ -13,6 +13,7 @@ import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import api from '../services/api';
 import { markStartup } from '../utils/startupPerf';
+import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
 
 export default function DashboardPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -21,7 +22,7 @@ export default function DashboardPage() {
   const navigate = useNavigate();
 
   // Selected date for daily entry & entries for selected day (defaults to today)
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = localTodayKey();
   const [selectedDate, setSelectedDate] = useState(todayStr);
 
   // Accounts state
@@ -104,23 +105,20 @@ export default function DashboardPage() {
 
     // Days with expense records count
     const uniqueDays = new Set(
-      everydayExpenses.map((t) => {
-        const d = new Date(t.date);
-        return isNaN(d) ? '' : d.toISOString().split('T')[0];
-      }).filter(Boolean)
+      everydayExpenses.map((t) => getExpenseDateKey(t.date)).filter(Boolean)
     );
 
-    // Today's expenses
-    const todayFormatted = new Date().toISOString().split('T')[0];
+    // Today's expenses (local calendar day)
+    const todayFormatted = localTodayKey();
     const todayExpenses = everydayExpenses.filter((t) => {
-      const d = new Date(t.date).toISOString().split('T')[0];
+      const d = getExpenseDateKey(t.date);
       return d === todayFormatted;
     });
     const todayTotal = todayExpenses.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
 
     // Entries for selected date
     const selectedEntries = everydayExpenses.filter((t) => {
-      const d = new Date(t.date).toISOString().split('T')[0];
+      const d = getExpenseDateKey(t.date);
       return d === targetDate;
     });
     const selectedTotal = selectedEntries.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
@@ -197,7 +195,7 @@ export default function DashboardPage() {
       amount: entry.amount,
       account: entry.account || 'Cash in Hand',
       category: entry.category || 'General',
-      date: entry.date ? new Date(entry.date).toISOString().split('T')[0] : todayStr,
+      date: getExpenseDateKey(entry.date) || todayStr,
     });
     setShowExpenseModal(true);
   };

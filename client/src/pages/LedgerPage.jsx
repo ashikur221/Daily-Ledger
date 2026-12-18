@@ -16,6 +16,7 @@ import {
   resolveDateRange,
   isExpenseInDateRange,
   getExpenseDateKey,
+  localTodayKey,
 } from '../utils/dateFilters';
 import { exportExpensesToCSV, exportExpensesToPDF } from '../utils/expenseExport';
 
@@ -76,7 +77,7 @@ export default function LedgerPage({ initialType = '' }) {
     amount: '',
     category: 'Food',
     account: 'Cash in Hand',
-    date: new Date().toISOString().split('T')[0],
+    date: localTodayKey(),
   });
 
   // Track which date accordions are open (default all or first 5 open)
@@ -114,7 +115,7 @@ export default function LedgerPage({ initialType = '' }) {
       const expensesOnly = local.filter((t) => t.type === 'expense');
       if (expensesOnly.length > 0) {
         const dates = expensesOnly
-          .map((t) => new Date(t.date).toISOString().split('T')[0])
+          .map((t) => getExpenseDateKey(t.date))
           .sort();
         setFromDate(dates[0]);
         setToDate(dates[dates.length - 1]);
@@ -154,7 +155,7 @@ export default function LedgerPage({ initialType = '' }) {
 
   const uniqueRecordedDays = useMemo(() => {
     const daySet = new Set(
-      allExpenses.map((t) => new Date(t.date).toISOString().split('T')[0])
+      allExpenses.map((t) => getExpenseDateKey(t.date)).filter(Boolean)
     );
     return daySet.size;
   }, [allExpenses]);
@@ -443,7 +444,7 @@ export default function LedgerPage({ initialType = '' }) {
       amount: '',
       category: 'Food & drinks',
       account: defaultAcc,
-      date: dateKey || new Date().toISOString().split('T')[0],
+      date: dateKey || localTodayKey(),
     });
     setShowModal(true);
   };
@@ -455,7 +456,7 @@ export default function LedgerPage({ initialType = '' }) {
       amount: tx.amount,
       category: tx.category || 'General',
       account: tx.account || 'Cash in Hand',
-      date: new Date(tx.date).toISOString().split('T')[0],
+      date: getExpenseDateKey(tx.date),
     });
     setShowModal(true);
   };
@@ -577,7 +578,7 @@ export default function LedgerPage({ initialType = '' }) {
 
     const filtered = allExpenses
       .filter((t) => {
-        const d = new Date(t.date).toISOString().split('T')[0];
+        const d = getExpenseDateKey(t.date);
         return d >= fromDate && d <= toDate;
       })
       .sort((a, b) => new Date(a.date) - new Date(b.date));

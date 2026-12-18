@@ -1,13 +1,12 @@
 import React from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import { CategoryIcon, ICON_STROKE } from './AppIcons';
+import { localTodayKey, localDayOffsetKey } from '../utils/dateFilters';
 
 export const formatDateGroupHeading = (dateStr) => {
   try {
-    const todayStr = new Date().toISOString().split('T')[0];
-    const yest = new Date();
-    yest.setDate(yest.getDate() - 1);
-    const yesterdayStr = yest.toISOString().split('T')[0];
+    const todayStr = localTodayKey();
+    const yesterdayStr = localDayOffsetKey(-1);
 
     const d = new Date(dateStr + 'T00:00:00');
     const formattedDate = d
