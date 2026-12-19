@@ -34,7 +34,7 @@ import {
   buildPersonalizedNotifications,
   showNativeNotification,
 } from '../services/budgetNotificationService';
-import { getExpenseDateKey } from '../utils/dateFilters';
+import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
 import { subMoney } from '../utils/money';
 
 
@@ -144,20 +144,29 @@ export default function AiPage() {
     const itemizedTotal = localExpenses.reduce((s, e) => s + (Number(e.amount) || 0), 0);
     const daysMap = {};
     const catTotals = {};
-    const now = new Date();
-    const curY = now.getFullYear();
-    const curM = now.getMonth();
-    const prevDate = new Date(curY, curM - 1, 1);
-    const prevY = prevDate.getFullYear();
-    const prevM = prevDate.getMonth();
+    // Phase 5A: derive current/previous month as YYYY-MM strings from the
+    // user's local calendar (localTodayKey), not from UTC Date accessors.
+    // This matches the month-bucketing in ReportsPage and fixes the off-by-one
+    // that mis-buckets near-boundary expenses for UTC+ users (e.g. Asia/Dhaka).
+    const curMonthKey = localTodayKey().slice(0, 7); // 'YYYY-MM' in local tz
+    const curMonthDate = new Date(`${curMonthKey}-15T12:00:00`);
+    const prevMonthDate = new Date(
+      curMonthDate.getFullYear(),
+      curMonthDate.getMonth() - 1,
+      15,
+      12,
+      0,
+      0
+    );
+    const prevMonthKey = `${prevMonthDate.getFullYear()}-${String(
+      prevMonthDate.getMonth() + 1
+    ).padStart(2, '0')}`;
     let currentMonthSpend = 0;
     let prevMonthSpend = 0;
 
     localExpenses.forEach((e) => {
-      const d = new Date(e.date);
-      if (isNaN(d.getTime())) return;
-      // Phase 4E: use timezone-aware key so the daily heatmap buckets expenses
-      // on the correct local calendar day, consistent with Dashboard/Reports.
+      // Phase 4E + 5A: getExpenseDateKey handles all stored formats (bare
+      // YYYY-MM-DD, UTC-midnight ISO, full timestamps) in a timezone-aware way.
       const key = getExpenseDateKey(e.date);
       if (!key) return;
       const amt = Number(e.amount) || 0;
@@ -166,8 +175,10 @@ export default function AiPage() {
       const cat = e.category && e.category !== 'General' ? e.category : 'General';
       catTotals[cat] = (catTotals[cat] || 0) + amt;
 
-      if (d.getFullYear() === curY && d.getMonth() === curM) currentMonthSpend += amt;
-      if (d.getFullYear() === prevY && d.getMonth() === prevM) prevMonthSpend += amt;
+      // Phase 5A: compare YYYY-MM month prefix — no UTC accessor.
+      const monthKey = key.slice(0, 7);
+      if (monthKey === curMonthKey) currentMonthSpend += amt;
+      if (monthKey === prevMonthKey) prevMonthSpend += amt;
     });
 
     const dayEntries = Object.entries(daysMap);

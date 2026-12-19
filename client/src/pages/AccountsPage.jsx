@@ -27,6 +27,7 @@ import { recordInterAccountTransfer } from '../services/accountService';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
+import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
 
 export default function AccountsPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -59,7 +60,8 @@ export default function AccountsPage() {
     toAccount: '',
     amount: '',
     fee: '',
-    date: new Date().toISOString().split('T')[0],
+    // Phase 5A: use the user's local calendar date, not the UTC date.
+    date: localTodayKey(),
     note: '',
   });
 
@@ -213,7 +215,7 @@ export default function AccountsPage() {
       balance: acc.balance !== undefined ? String(acc.balance) : '0',
       institution: acc.institution || '',
       accountNumber: acc.accountNumber || '',
-      maturityDate: acc.maturityDate ? new Date(acc.maturityDate).toISOString().split('T')[0] : '',
+      maturityDate: acc.maturityDate ? getExpenseDateKey(acc.maturityDate) : '',
       notes: acc.notes || '',
       documentUrl: acc.documentUrl || '',
       documentName: acc.documentName || '',
@@ -432,7 +434,8 @@ export default function AccountsPage() {
       toAccount: defaultTo,
       amount: '',
       fee: '',
-      date: new Date().toISOString().split('T')[0],
+      // Phase 5A: use the user's local calendar date, not the UTC date.
+      date: localTodayKey(),
       note: '',
     });
     setShowTransferModal(true);

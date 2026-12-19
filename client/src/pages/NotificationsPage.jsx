@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { CategoryIcon, ICON_STROKE } from '../components/AppIcons';
 import { formatDateGroupHeading } from '../components/TransactionRow';
+import { getExpenseDateKey } from '../utils/dateFilters';
 import db from '../db/localDb';
 import { isRecordVisibleToUser } from '../db/userScope';
 import { getActiveUserId } from '../services/syncService';
@@ -416,7 +417,7 @@ export default function NotificationsPage() {
                               {relatedTx.date && (
                                 <>
                                   <span style={{ opacity: 0.45 }}>·</span>
-                                  <span>{formatDateGroupHeading(new Date(relatedTx.date).toISOString().split('T')[0])}</span>
+                                  <span>{formatDateGroupHeading(getExpenseDateKey(relatedTx.date))}</span>
                                 </>
                               )}
                             </div>

@@ -9,6 +9,7 @@ import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
+import { localTodayKey } from '../utils/dateFilters';
 
 export default function ToolsPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -25,7 +26,8 @@ export default function ToolsPage() {
   const [editingDebt, setEditingDebt] = useState(null);
 
   // Form states for Debt
-  const todayStr = new Date().toISOString().split('T')[0];
+  // Phase 5A: use the user's local calendar date for all form defaults.
+  const todayStr = localTodayKey();
   const [debtForm, setDebtForm] = useState({
     person: '',
     type: 'owe', // 'owe': They owe me (receive), 'owed': I owe them (pay)
