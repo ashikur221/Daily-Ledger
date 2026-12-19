@@ -34,6 +34,9 @@ import {
   buildPersonalizedNotifications,
   showNativeNotification,
 } from '../services/budgetNotificationService';
+import { getExpenseDateKey } from '../utils/dateFilters';
+import { subMoney } from '../utils/money';
+
 
 export default function AiPage() {
   const { user } = useAuth();
@@ -153,7 +156,10 @@ export default function AiPage() {
     localExpenses.forEach((e) => {
       const d = new Date(e.date);
       if (isNaN(d.getTime())) return;
-      const key = d.toISOString().split('T')[0];
+      // Phase 4E: use timezone-aware key so the daily heatmap buckets expenses
+      // on the correct local calendar day, consistent with Dashboard/Reports.
+      const key = getExpenseDateKey(e.date);
+      if (!key) return;
       const amt = Number(e.amount) || 0;
       daysMap[key] = (daysMap[key] || 0) + amt;
 
@@ -301,7 +307,9 @@ export default function AiPage() {
         const totalIncome = activeTxs
           .filter((t) => t.type === 'income' || t.type === 'deposit')
           .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-        const netCash = totalIncome - totalExpense;
+        // Phase 4E: use canonical money subtraction to avoid IEEE-754 drift in
+        // the advisory summary shown when the AI backend is unreachable.
+        const netCash = subMoney(totalIncome, totalExpense);
 
         const header = isActuallyOffline
           ? `📱 **Phone Offline Mode (No Wi-Fi / Data)**\n\nYou are currently offline. Conversational responses with Google Gemini require an internet connection, but your phone's stored ledger data remains 100% accessible:`

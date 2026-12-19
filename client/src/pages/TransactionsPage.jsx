@@ -13,6 +13,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
 import TransactionRow, { formatDateGroupHeading } from '../components/TransactionRow';
+import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
 
 const EXPENSE_CATEGORIES = [
   { value: 'Food & drinks', label: 'Food & Drinks' },
@@ -49,7 +50,8 @@ export default function TransactionsPage() {
     amount: '',
     category: 'Food & drinks',
     account: 'Cash in Hand',
-    date: new Date().toISOString().split('T')[0],
+    // Phase 4E: use the user's local calendar date, not the UTC date.
+    date: localTodayKey(),
   });
 
   // Infinite Scroll / batching
@@ -126,7 +128,9 @@ export default function TransactionsPage() {
     const q = searchQuery.trim().toLowerCase();
     return allExpenses.filter((tx) => {
       if (selectedDate) {
-        const dateKey = new Date(tx.date).toISOString().split('T')[0];
+        // Phase 4E: use timezone-aware key; preserves stored bare dates and
+        // UTC-midnight ISO strings, localises genuine timestamps.
+        const dateKey = getExpenseDateKey(tx.date);
         if (dateKey !== selectedDate) return false;
       }
       const txCat = (tx.category || 'General').trim();
@@ -165,7 +169,10 @@ export default function TransactionsPage() {
   const groupedByDate = useMemo(() => {
     const groups = {};
     filteredExpenses.forEach((tx) => {
-      const dateKey = new Date(tx.date).toISOString().split('T')[0];
+      // Phase 4E: use timezone-aware key so a user in Dhaka after local midnight
+      // sees the correct local calendar date, consistent with Dashboard/Reports.
+      const dateKey = getExpenseDateKey(tx.date);
+      if (!dateKey) return; // skip transactions with unparseable dates
       if (!groups[dateKey]) {
         groups[dateKey] = {
           date: dateKey,
@@ -270,7 +277,9 @@ export default function TransactionsPage() {
       amount: tx.amount,
       category: tx.category || 'General',
       account: tx.account || 'Cash in Hand',
-      date: new Date(tx.date).toISOString().split('T')[0],
+      // Phase 4E: extract the stored calendar date without shifting it by the
+      // viewer's UTC offset; falls back to today's local date for safety.
+      date: getExpenseDateKey(tx.date) || localTodayKey(),
     });
     setShowModal(true);
   };
