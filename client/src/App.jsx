@@ -53,7 +53,75 @@ const RegisterPage = React.lazy(() => import('./pages/RegisterPage'));
 function RouteSuspenseFallback() {
   return (
     <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '240px' }}>
-      <div className="spinner-lg" />
+      <div className="spinner-lg" role="status" aria-label="Loading" />
+    </div>
+  );
+}
+
+function PwaUpdateBanner() {
+  const [show, setShow] = React.useState(false);
+  React.useEffect(() => {
+    const handler = () => setShow(true);
+    window.addEventListener('daily_ledger:pwa_update_available', handler);
+    return () => window.removeEventListener('daily_ledger:pwa_update_available', handler);
+  }, []);
+  if (!show) return null;
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      style={{
+        position: 'fixed',
+        bottom: '72px',
+        left: '50%',
+        transform: 'translateX(-50%)',
+        zIndex: 9999,
+        background: '#0f172a',
+        border: '1px solid #38bdf8',
+        borderRadius: '12px',
+        padding: '10px 18px',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '12px',
+        boxShadow: '0 4px 24px rgba(0,0,0,0.5)',
+        fontSize: '0.85rem',
+        color: '#f1f5f9',
+        whiteSpace: 'nowrap',
+      }}
+    >
+      <span>🔄 Update available</span>
+      <button
+        type="button"
+        onClick={() => window.location.reload()}
+        style={{
+          background: '#38bdf8',
+          color: '#0f172a',
+          border: 'none',
+          borderRadius: '7px',
+          padding: '5px 14px',
+          fontWeight: 700,
+          fontSize: '0.8rem',
+          cursor: 'pointer',
+        }}
+      >
+        Refresh
+      </button>
+      <button
+        type="button"
+        onClick={() => setShow(false)}
+        aria-label="Dismiss update notification"
+        style={{
+          background: 'none',
+          border: 'none',
+          color: '#64748b',
+          cursor: 'pointer',
+          fontSize: '1rem',
+          lineHeight: 1,
+          padding: '0 2px',
+        }}
+      >
+        ✕
+      </button>
     </div>
   );
 }
@@ -239,7 +307,7 @@ function AppContent() {
     return (
       <div className="app-loader">
         <img src="/app-logo.png" alt="Daily Ledger" className="app-loader-icon" />
-        <div className="spinner-lg" />
+        <div className="spinner-lg" role="status" aria-label="Loading Daily Ledger" />
         <p>Loading Daily Ledger...</p>
       </div>
     );
@@ -401,6 +469,8 @@ function AppContent() {
         <SyncConflictBanner />
         {/* Phase 2.1 Batch 1: surface writes that exhausted their bounded retries and are recoverable */}
         <NeedsAttentionBanner />
+        {/* Phase 5H: PWA update available — user-initiated refresh, never force-reloads mid-entry */}
+        <PwaUpdateBanner />
         <React.Suspense fallback={<RouteSuspenseFallback />}>
           <PageTransition>
             {(displayLocation) => (
