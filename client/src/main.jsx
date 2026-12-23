@@ -13,7 +13,10 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     .catch(() => {});
 }
 
-// Register PWA service worker for offline support with auto-reload on update
+// Register PWA service worker for offline support
+// onNeedRefresh: dispatch a custom event so the app shell can show a
+// user-initiated "Update available" banner instead of force-reloading.
+// A forced reload mid-entry would discard unsaved financial data.
 registerSW({
   immediate: true,
   onRegisteredSW(swUrl, r) {
@@ -25,8 +28,7 @@ registerSW({
     }
   },
   onNeedRefresh() {
-    // Automatically activate new service worker and refresh
-    window.location.reload();
+    window.dispatchEvent(new CustomEvent('daily_ledger:pwa_update_available'));
   },
 });
 

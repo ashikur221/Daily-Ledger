@@ -25,7 +25,8 @@ import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import MarkdownRenderer from '../components/MarkdownRenderer';
-import db from '../db/localDb';
+import { getScopedRecords } from '../db/localDb';
+import { getActiveUserId } from '../services/syncService';
 import {
   getNotificationSettings,
   enableSmartNotifications,
@@ -33,6 +34,9 @@ import {
   buildPersonalizedNotifications,
   showNativeNotification,
 } from '../services/budgetNotificationService';
+import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
+import { subMoney, sumMoney } from '../utils/money';
+
 
 export default function AiPage() {
   const { user } = useAuth();
@@ -131,7 +135,7 @@ export default function AiPage() {
 
   const loadLocalExpenses = async () => {
     try {
-      const txs = await db.transactions.where('isDeleted').equals(0).toArray();
+      const txs = await getScopedRecords('transactions', getActiveUserId());
       setLocalExpenses(txs.filter((t) => t.type === 'expense' && t.category !== 'Banking'));
     } catch {}
   };
@@ -140,27 +144,41 @@ export default function AiPage() {
     const itemizedTotal = localExpenses.reduce((s, e) => s + (Number(e.amount) || 0), 0);
     const daysMap = {};
     const catTotals = {};
-    const now = new Date();
-    const curY = now.getFullYear();
-    const curM = now.getMonth();
-    const prevDate = new Date(curY, curM - 1, 1);
-    const prevY = prevDate.getFullYear();
-    const prevM = prevDate.getMonth();
+    // Phase 5A: derive current/previous month as YYYY-MM strings from the
+    // user's local calendar (localTodayKey), not from UTC Date accessors.
+    // This matches the month-bucketing in ReportsPage and fixes the off-by-one
+    // that mis-buckets near-boundary expenses for UTC+ users (e.g. Asia/Dhaka).
+    const curMonthKey = localTodayKey().slice(0, 7); // 'YYYY-MM' in local tz
+    const curMonthDate = new Date(`${curMonthKey}-15T12:00:00`);
+    const prevMonthDate = new Date(
+      curMonthDate.getFullYear(),
+      curMonthDate.getMonth() - 1,
+      15,
+      12,
+      0,
+      0
+    );
+    const prevMonthKey = `${prevMonthDate.getFullYear()}-${String(
+      prevMonthDate.getMonth() + 1
+    ).padStart(2, '0')}`;
     let currentMonthSpend = 0;
     let prevMonthSpend = 0;
 
     localExpenses.forEach((e) => {
-      const d = new Date(e.date);
-      if (isNaN(d.getTime())) return;
-      const key = d.toISOString().split('T')[0];
+      // Phase 4E + 5A: getExpenseDateKey handles all stored formats (bare
+      // YYYY-MM-DD, UTC-midnight ISO, full timestamps) in a timezone-aware way.
+      const key = getExpenseDateKey(e.date);
+      if (!key) return;
       const amt = Number(e.amount) || 0;
       daysMap[key] = (daysMap[key] || 0) + amt;
 
       const cat = e.category && e.category !== 'General' ? e.category : 'General';
       catTotals[cat] = (catTotals[cat] || 0) + amt;
 
-      if (d.getFullYear() === curY && d.getMonth() === curM) currentMonthSpend += amt;
-      if (d.getFullYear() === prevY && d.getMonth() === prevM) prevMonthSpend += amt;
+      // Phase 5A: compare YYYY-MM month prefix — no UTC accessor.
+      const monthKey = key.slice(0, 7);
+      if (monthKey === curMonthKey) currentMonthSpend += amt;
+      if (monthKey === prevMonthKey) prevMonthSpend += amt;
     });
 
     const dayEntries = Object.entries(daysMap);
@@ -292,15 +310,17 @@ export default function AiPage() {
 
       let fallbackSummary = '';
       try {
-        const txs = (await db.transactions?.toArray()) || [];
+        const txs = await getScopedRecords('transactions', getActiveUserId());
         const activeTxs = txs.filter((t) => !t.isDeleted);
-        const totalExpense = activeTxs
-          .filter((t) => t.type === 'expense')
-          .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-        const totalIncome = activeTxs
-          .filter((t) => t.type === 'income' || t.type === 'deposit')
-          .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-        const netCash = totalIncome - totalExpense;
+        const totalExpense = sumMoney(
+          activeTxs.filter((t) => t.type === 'expense').map((t) => t.amount)
+        );
+        const totalIncome = sumMoney(
+          activeTxs.filter((t) => t.type === 'income' || t.type === 'deposit').map((t) => t.amount)
+        );
+        // Phase 4E: use canonical money subtraction to avoid IEEE-754 drift in
+        // the advisory summary shown when the AI backend is unreachable.
+        const netCash = subMoney(totalIncome, totalExpense);
 
         const header = isActuallyOffline
           ? `📱 **Phone Offline Mode (No Wi-Fi / Data)**\n\nYou are currently offline. Conversational responses with Google Gemini require an internet connection, but your phone's stored ledger data remains 100% accessible:`
@@ -349,17 +369,19 @@ export default function AiPage() {
       const allocated = parseFloat(goalForm.allocatedSavings) || 0;
       const remaining = Math.max(0, target - allocated);
       const monthly = Math.ceil(remaining / months);
+      const completionDate = new Date(Date.now() + months * 30 * 24 * 60 * 60 * 1000)
+        .toLocaleDateString('en-GB', { month: 'short', year: 'numeric' });
 
       setGoalResult({
         goalName: goalForm.goalName || 'Financial Goal',
         targetAmount: target,
-        allocatedSavings: allocated,
-        remainingAmount: remaining,
         targetMonths: months,
-        monthlySavingsRequired: monthly,
-        isFeasible: true,
-        projectedCompletionDate: new Date(Date.now() + months * 30 * 24 * 60 * 60 * 1000).toISOString(),
-        feasibilityNote: '📱 Calculated directly on your phone using local offline arithmetic (no Wi-Fi needed).',
+        feasibility: monthly <= allocated * 0.5 ? 'Comfortable' : 'Achievable',
+        remainingTarget: remaining,
+        requiredMonthlySavings: monthly,
+        estimatedCompletionDate: completionDate,
+        advice: '📱 Calculated locally on your device (offline). Connect to get a full AI-powered plan.',
+        emergencyBufferPreserved: 0,
       });
       toast.info('Goal calculated locally on device');
     } finally {

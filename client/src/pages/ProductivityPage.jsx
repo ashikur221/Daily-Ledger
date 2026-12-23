@@ -17,9 +17,10 @@ import {
   FileText,
 } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
-import { queueSync, pullDeltaChanges } from '../services/syncService';
+import { queueSync, pullDeltaChanges, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
@@ -78,6 +79,9 @@ export default function ProductivityPage({ section = '' }) {
     notes: '',
   });
   const [showAddVaultModal, setShowAddVaultModal] = useState(false);
+  const [showChangePinModal, setShowChangePinModal] = useState(false);
+  const [changePinForm, setChangePinForm] = useState({ currentPin: '', newPin: '', confirmPin: '' });
+  const [isChangingPin, setIsChangingPin] = useState(false);
 
   useEffect(() => {
     loadLocalData();
@@ -91,7 +95,7 @@ export default function ProductivityPage({ section = '' }) {
 
   const loadLocalData = async () => {
     try {
-      let allTools = await db.tools.where('isDeleted').equals(0).toArray();
+      let allTools = await getScopedRecords('tools', getActiveUserId());
       let localTodos = allTools.filter((t) => t.toolType === 'todo');
       let localVault = allTools.filter((t) => t.toolType === 'vault_item');
       setTodos(localTodos);
@@ -101,7 +105,7 @@ export default function ProductivityPage({ section = '' }) {
       if (localVault.length === 0 && isOnline) {
         pullDeltaChanges(true).then(async (res) => {
           if (res?.pulled > 0) {
-            allTools = await db.tools.where('isDeleted').equals(0).toArray();
+            allTools = await getScopedRecords('tools', getActiveUserId());
             setTodos(allTools.filter((t) => t.toolType === 'todo'));
             setVaultItems(allTools.filter((t) => t.toolType === 'vault_item'));
           }
@@ -132,7 +136,7 @@ export default function ProductivityPage({ section = '' }) {
       clientUpdatedAt: new Date(),
     };
 
-    await db.tools.put(todoRecord);
+    await db.tools.put(stampOwnership(todoRecord, getActiveUserId()));
     await queueSync('tools', localId);
     refreshPendingCount();
 
@@ -162,7 +166,7 @@ export default function ProductivityPage({ section = '' }) {
       clientUpdatedAt: new Date(),
     };
 
-    await db.tools.put(updatedRecord);
+    await db.tools.put(preserveOwnership(updatedRecord, todo));
     await queueSync('tools', todo.localId);
     refreshPendingCount();
 
@@ -189,7 +193,13 @@ export default function ProductivityPage({ section = '' }) {
     });
     if (!ok) return;
 
-    await db.tools.update(localId, { isDeleted: 1, synced: false });
+    const existingTodo = typeof item === 'object' && item ? item : await db.tools.get(localId);
+    await db.tools.put(
+      preserveOwnership(
+        { ...existingTodo, isDeleted: 1, synced: false, clientUpdatedAt: new Date() },
+        existingTodo
+      )
+    );
     await queueSync('tools', localId);
     refreshPendingCount();
 
@@ -242,6 +252,69 @@ export default function ProductivityPage({ section = '' }) {
     }
   };
 
+  const handleChangeMasterPin = async (e) => {
+    e.preventDefault();
+    const { currentPin, newPin, confirmPin } = changePinForm;
+    if (!currentPin || !newPin || !confirmPin) {
+      toast.warning('All three fields are required.');
+      return;
+    }
+    if (newPin.length < 4) {
+      toast.warning('New PIN must be at least 4 characters.');
+      return;
+    }
+    if (newPin !== confirmPin) {
+      toast.error('New PIN and confirmation do not match.');
+      return;
+    }
+    if (currentPin !== masterPin) {
+      toast.error('Current PIN is incorrect.');
+      return;
+    }
+    setIsChangingPin(true);
+    try {
+      // Phase 1: re-encrypt all items in memory first (no Dexie writes yet).
+      // This ensures that if any encryptSecret call fails, nothing is written
+      // and no mixed-encryption state can occur.
+      const reEncryptedItems = [];
+      for (const item of vaultItems) {
+        const existing = unlockedSecrets[item.localId];
+        if (!existing) continue;
+        const reEncrypted = await encryptSecret(JSON.stringify(existing), newPin);
+        reEncryptedItems.push(
+          preserveOwnership(
+            { ...item, data: { ...item.data, encryptedPayload: reEncrypted }, synced: false, clientUpdatedAt: new Date() },
+            item
+          )
+        );
+      }
+
+      // Phase 2: write all updated items atomically in a single Dexie transaction.
+      // If any write fails the whole transaction rolls back — no partial state.
+      await db.transaction('rw', db.tools, async () => {
+        for (const updated of reEncryptedItems) {
+          await db.tools.put(updated);
+        }
+      });
+
+      // Phase 3: queue sync for each re-encrypted item (outside the transaction
+      // so a sync-queue failure does not roll back the already-committed crypto).
+      for (const updated of reEncryptedItems) {
+        await queueSync('tools', updated.localId);
+      }
+
+      // Phase 4: update the in-session master PIN only after all writes succeed.
+      setMasterPin(newPin);
+      setChangePinForm({ currentPin: '', newPin: '', confirmPin: '' });
+      setShowChangePinModal(false);
+      toast.success('Master PIN changed successfully. All vault items re-encrypted.');
+    } catch {
+      toast.error('Failed to change Master PIN. No data was lost.');
+    } finally {
+      setIsChangingPin(false);
+    }
+  };
+
   const handleSaveVaultItem = async (e) => {
     e.preventDefault();
     if (!vaultForm.title.trim()) {
@@ -275,7 +348,7 @@ export default function ProductivityPage({ section = '' }) {
         clientUpdatedAt: new Date(),
       };
 
-      await db.tools.put(vaultRecord);
+      await db.tools.put(stampOwnership(vaultRecord, getActiveUserId()));
       await queueSync('tools', localId);
       refreshPendingCount();
 
@@ -324,7 +397,13 @@ export default function ProductivityPage({ section = '' }) {
     });
     if (!ok) return;
 
-    await db.tools.update(localId, { isDeleted: 1, synced: false });
+    const existingVault = typeof item === 'object' && item ? item : await db.tools.get(localId);
+    await db.tools.put(
+      preserveOwnership(
+        { ...existingVault, isDeleted: 1, synced: false, clientUpdatedAt: new Date() },
+        existingVault
+      )
+    );
     await queueSync('tools', localId);
     refreshPendingCount();
 
@@ -559,37 +638,59 @@ export default function ProductivityPage({ section = '' }) {
             </div>
 
             {isVaultUnlocked && (
-              <button
-                onClick={() => {
-                  if (vaultSession) {
-                    vaultSession.lockVault();
-                  } else {
-                    setIsVaultUnlocked(false);
-                    setUnlockedSecrets({});
-                    setMasterPin('');
-                  }
-                  setVaultSearchQuery('');
-                  setVaultCategoryFilter('all');
-                  toast.info('Vault Locked');
-                }}
-                style={{
-                  height: '34px',
-                  padding: '0 14px',
-                  borderRadius: '8px',
-                  fontSize: '0.78rem',
-                  fontWeight: 600,
-                  color: '#fb7185',
-                  background: 'rgba(225, 29, 72, 0.15)',
-                  border: '1px solid rgba(225, 29, 72, 0.3)',
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                }}
-              >
-                <Lock size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
-                <span>Lock Vault</span>
-              </button>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  onClick={() => setShowChangePinModal(true)}
+                  style={{
+                    height: '34px',
+                    padding: '0 14px',
+                    borderRadius: '8px',
+                    fontSize: '0.78rem',
+                    fontWeight: 600,
+                    color: '#38bdf8',
+                    background: 'rgba(56, 189, 248, 0.1)',
+                    border: '1px solid rgba(56, 189, 248, 0.3)',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                  }}
+                >
+                  <ShieldCheck size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                  <span>Change PIN</span>
+                </button>
+                <button
+                  onClick={() => {
+                    if (vaultSession) {
+                      vaultSession.lockVault();
+                    } else {
+                      setIsVaultUnlocked(false);
+                      setUnlockedSecrets({});
+                      setMasterPin('');
+                    }
+                    setVaultSearchQuery('');
+                    setVaultCategoryFilter('all');
+                    toast.info('Vault Locked');
+                  }}
+                  style={{
+                    height: '34px',
+                    padding: '0 14px',
+                    borderRadius: '8px',
+                    fontSize: '0.78rem',
+                    fontWeight: 600,
+                    color: '#fb7185',
+                    background: 'rgba(225, 29, 72, 0.15)',
+                    border: '1px solid rgba(225, 29, 72, 0.3)',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                  }}
+                >
+                  <Lock size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                  <span>Lock Vault</span>
+                </button>
+              </div>
             )}
           </div>
 
@@ -1022,6 +1123,79 @@ export default function ProductivityPage({ section = '' }) {
                 >
                   <Lock size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
                   <span>Encrypt &amp; Save</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+
+      {/* Modal: Change Master PIN */}
+      {showChangePinModal && (
+        <div className="modal-overlay" onClick={() => { setShowChangePinModal(false); setChangePinForm({ currentPin: '', newPin: '', confirmPin: '' }); }}>
+          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '420px' }}>
+            <div className="modal-header">
+              <h2 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <ShieldCheck size={18} strokeWidth={ICON_STROKE} color="#38bdf8" aria-hidden="true" />
+                <span>Change Master PIN</span>
+              </h2>
+              <button type="button" className="modal-close-btn" onClick={() => { setShowChangePinModal(false); setChangePinForm({ currentPin: '', newPin: '', confirmPin: '' }); }}>✕</button>
+            </div>
+            <form onSubmit={handleChangeMasterPin} className="modal-form">
+              <div className="form-item">
+                <label className="form-label" htmlFor="vault-current-pin">Current Master PIN</label>
+                <input
+                  id="vault-current-pin"
+                  type="password"
+                  className="field"
+                  placeholder="Enter your current PIN"
+                  value={changePinForm.currentPin}
+                  onChange={(e) => setChangePinForm({ ...changePinForm, currentPin: e.target.value })}
+                  required
+                  autoFocus
+                />
+              </div>
+              <div className="form-item">
+                <label className="form-label" htmlFor="vault-new-pin">New Master PIN</label>
+                <input
+                  id="vault-new-pin"
+                  type="password"
+                  className="field"
+                  placeholder="Min 4 characters"
+                  value={changePinForm.newPin}
+                  onChange={(e) => setChangePinForm({ ...changePinForm, newPin: e.target.value })}
+                  required
+                />
+              </div>
+              <div className="form-item">
+                <label className="form-label" htmlFor="vault-confirm-pin">Confirm New Master PIN</label>
+                <input
+                  id="vault-confirm-pin"
+                  type="password"
+                  className="field"
+                  placeholder="Repeat new PIN"
+                  value={changePinForm.confirmPin}
+                  onChange={(e) => setChangePinForm({ ...changePinForm, confirmPin: e.target.value })}
+                  required
+                />
+              </div>
+              <div className="modal-actions" style={{ marginTop: '16px' }}>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => { setShowChangePinModal(false); setChangePinForm({ currentPin: '', newPin: '', confirmPin: '' }); }}
+                  style={{ height: '42px', borderRadius: '10px' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isChangingPin}
+                  className="primary"
+                  style={{ height: '42px', borderRadius: '10px', fontWeight: 700 }}
+                >
+                  {isChangingPin ? 'Re-encrypting...' : 'Change PIN'}
                 </button>
               </div>
             </form>

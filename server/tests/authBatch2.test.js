@@ -55,9 +55,10 @@ test('login stores SHA-256 session hash (never plaintext) and sets 1d vs 90d exp
     const res1d = makeRes();
     await login({ body: { email: 'u@example.com', password: 'pw', rememberMe: false } }, res1d);
     assert.equal(res1d.statusCode, 200);
+    assert.equal(res1d.body.refreshToken, undefined);
     assert.equal(capturedPush.rm, false);
-    assert.equal(capturedPush.tokenHash, hashToken(res1d.body.refreshToken));
-    assert.notEqual(capturedPush.tokenHash, res1d.body.refreshToken);
+    assert.equal(capturedPush.tokenHash, hashToken(res1d.cookies.refreshToken.val));
+    assert.notEqual(capturedPush.tokenHash, res1d.cookies.refreshToken.val);
     const diff1d = capturedPush.expiresAt.getTime() - capturedPush.updatedAt.getTime();
     assert.equal(diff1d, 24 * 60 * 60 * 1000);
 
@@ -170,4 +171,11 @@ test('legacy refresh migration: infers 1d/90d rm, enforces cutoff, preserves oth
     User.findOneAndUpdate = origFindOneAndUpdate;
     delete process.env.LEGACY_REFRESH_CUTOFF_ISO;
   }
+});
+
+test('LOW-2: login does not log password-match result to console', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.resolve(__dirname, '../controllers/authController.js'), 'utf8');
+  assert.doesNotMatch(src, /Password match result/);
 });

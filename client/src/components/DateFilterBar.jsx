@@ -2,18 +2,15 @@ import React, { useRef } from 'react';
 import { CalendarDays, X } from 'lucide-react';
 import { ICON_STROKE } from './AppIcons';
 import { formatDateGroupHeading } from './TransactionRow';
+import { localTodayKey, localDayOffsetKey } from '../utils/dateFilters';
 
 /**
  * Reusable Quick-Date + Calendar Pill Filter Bar.
  */
 export default function DateFilterBar({ selectedDate, onChangeDate }) {
   const dateInputRef = useRef(null);
-  const todayStr = new Date().toISOString().split('T')[0];
-  const yesterdayStr = (() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 1);
-    return d.toISOString().split('T')[0];
-  })();
+  const todayStr = localTodayKey();
+  const yesterdayStr = localDayOffsetKey(-1);
 
   const isCustomDate = Boolean(
     selectedDate && selectedDate !== todayStr && selectedDate !== yesterdayStr

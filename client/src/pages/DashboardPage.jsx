@@ -3,15 +3,19 @@ import { useNavigate } from 'react-router-dom';
 import { v4 as uuidv4 } from 'uuid';
 import { Plus, Wallet, Pencil, Receipt, ChevronRight } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
-import NotificationBell from '../components/NotificationBell';
-import db from '../db/localDb';
+import TransactionRow, { formatDateGroupHeading } from '../components/TransactionRow';
+import db, { getScopedRecords } from '../db/localDb';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
-import { queueSync } from '../services/syncService';
+import { queueSync, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import api from '../services/api';
 import { markStartup } from '../utils/startupPerf';
+import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
+import { sumMoney } from '../utils/money';
+import { computeBalanceSummary } from '../utils/balanceRules';
 
 export default function DashboardPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -20,7 +24,7 @@ export default function DashboardPage() {
   const navigate = useNavigate();
 
   // Selected date for daily entry & entries for selected day (defaults to today)
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = localTodayKey();
   const [selectedDate, setSelectedDate] = useState(todayStr);
 
   // Accounts state
@@ -66,7 +70,7 @@ export default function DashboardPage() {
     try {
       // 1. Load active transactions and accounts
       const [allTx, allAccounts] = await Promise.all([
-        db.transactions.where('isDeleted').equals(0).toArray(),
+        getScopedRecords('transactions', getActiveUserId()),
         getAllAccounts(),
       ]);
       markStartup('dl:db_ready', { txCount: allTx.length, accountCount: allAccounts.length });
@@ -82,55 +86,44 @@ export default function DashboardPage() {
   };
 
   const calculateMetrics = (txs, targetDate, accountsList = []) => {
-    // Everyday Tk in (deposits / allowances) vs Everyday expenses (excluding bank transfers/bank balance)
+    // Everyday expenses (excluding bank transfers/bank balance) drive the
+    // "all recorded expenses" / "recorded days" tiles only.
     const everydayExpenses = txs.filter((t) => t.type === 'expense' && t.category !== 'Banking');
-    const everydayDeposits = txs.filter((t) => t.type === 'income' && t.category !== 'Banking');
 
-    const totalExpenseAmount = everydayExpenses.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-    const totalDepositAmount = everydayDeposits.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const totalExpenseAmount = sumMoney(everydayExpenses.map((t) => t.amount));
 
-    // Liquid balance from registered accounts (Bank, MFS, Cash)
-    const liquidAccs = accountsList.filter((a) => a.type !== 'fdr' && a.type !== 'asset');
-    const accountsTotal = liquidAccs.reduce((sum, a) => sum + (Number(a.balance) || 0), 0);
-
-    // Cash in Hand: accounts of type 'cash' or name containing 'cash'
-    const cashAccs = accountsList.filter((a) => a.type === 'cash' || /cash/i.test(a.name));
-    const cashTotal = cashAccs.reduce((sum, a) => sum + (Number(a.balance) || 0), 0);
-
-    // If user has set up accounts, use the real liquid accounts total; otherwise fallback to deposits - expenses
-    const trueLiquidBalance = liquidAccs.length > 0 ? accountsTotal : Math.max(0, totalDepositAmount - totalExpenseAmount);
-    const cashInHand = cashAccs.length > 0 ? cashTotal : (accountsList.length === 0 ? trueLiquidBalance : 0);
+    // Phase 4B: Cash in Hand and Liquid Balance are the authoritative balances
+    // of the registered accounts. They are NEVER inferred from total income
+    // minus total expenses, and a missing Cash/Money-Bag account yields 0.
+    const { liquidBalance, cashInHand } = computeBalanceSummary(accountsList);
 
     // Days with expense records count
     const uniqueDays = new Set(
-      everydayExpenses.map((t) => {
-        const d = new Date(t.date);
-        return isNaN(d) ? '' : d.toISOString().split('T')[0];
-      }).filter(Boolean)
+      everydayExpenses.map((t) => getExpenseDateKey(t.date)).filter(Boolean)
     );
 
-    // Today's expenses
-    const todayFormatted = new Date().toISOString().split('T')[0];
+    // Today's expenses (local calendar day)
+    const todayFormatted = localTodayKey();
     const todayExpenses = everydayExpenses.filter((t) => {
-      const d = new Date(t.date).toISOString().split('T')[0];
+      const d = getExpenseDateKey(t.date);
       return d === todayFormatted;
     });
-    const todayTotal = todayExpenses.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const todayTotal = sumMoney(todayExpenses.map((t) => t.amount));
 
     // Entries for selected date
     const selectedEntries = everydayExpenses.filter((t) => {
-      const d = new Date(t.date).toISOString().split('T')[0];
+      const d = getExpenseDateKey(t.date);
       return d === targetDate;
     });
-    const selectedTotal = selectedEntries.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const selectedTotal = sumMoney(selectedEntries.map((t) => t.amount));
 
     setStats({
-      balance: trueLiquidBalance,
+      balance: liquidBalance,
       cashInHand,
       todayTotal,
       allExpenses: totalExpenseAmount,
       recordedDays: uniqueDays.size,
-      remaining: trueLiquidBalance,
+      remaining: liquidBalance,
     });
     setDayEntries(selectedEntries);
     setDayTotal(selectedTotal);
@@ -196,7 +189,7 @@ export default function DashboardPage() {
       amount: entry.amount,
       account: entry.account || 'Cash in Hand',
       category: entry.category || 'General',
-      date: entry.date ? new Date(entry.date).toISOString().split('T')[0] : todayStr,
+      date: getExpenseDateKey(entry.date) || todayStr,
     });
     setShowExpenseModal(true);
   };
@@ -215,18 +208,33 @@ export default function DashboardPage() {
 
     const localId = editingTx?.localId || uuidv4();
     const chosenAcc = (expenseForm.account || 'Cash in Hand').trim();
-    const newTx = {
+    // Phase 4C: stamp the stable account localId so later references survive renames.
+    const chosenAccId =
+      (availableAccounts || []).find(
+        (a) => String(a.name || '').toLowerCase() === chosenAcc.toLowerCase()
+      )?.localId ?? null;
+    // Stamp ownership on create; preserve the original owner on update (C1).
+    const baseTx = {
       localId,
       type: 'expense',
       amount: numAmount,
       category: expenseForm.category || 'General',
       account: chosenAcc,
+      accountLocalId: chosenAccId,
       date: new Date(expenseForm.date),
       note: expenseForm.title.trim(),
       synced: false,
       isDeleted: 0,
       clientUpdatedAt: new Date(),
     };
+    // C7/C3: carry the authoritative base revision onto updates so the
+    // revision-protected sync queue sends the correct expectedRevision.
+    const newTx = editingTx
+      ? preserveOwnership(
+          { ...baseTx, baseRevision: editingTx.baseRevision ?? editingTx.revision ?? null },
+          editingTx
+        )
+      : stampOwnership(baseTx, getActiveUserId());
 
     try {
       await db.transactions.put(newTx);
@@ -234,19 +242,40 @@ export default function DashboardPage() {
 
       // Reconcile balance
       if (editingTx) {
-        await adjustAccountBalance(editingTx.account || 'Cash in Hand', Number(editingTx.amount));
+        // Phase 4C: revert by stable localId; never auto-create a phantom account.
+        await adjustAccountBalance(editingTx.account || 'Cash in Hand', Number(editingTx.amount), 'bank', {
+          accountLocalId: editingTx.accountLocalId,
+          allowCreate: false,
+        });
       }
-      await adjustAccountBalance(chosenAcc, -numAmount);
+      await adjustAccountBalance(chosenAcc, -numAmount, 'bank', { accountLocalId: chosenAccId });
 
-      if (isOnline) {
+      // C7: updates are pushed ONLY through the revision-protected sync queue
+      // (queueSync above). There is intentionally no direct PUT here — a stale
+      // direct write used to succeed silently (last-writer-wins) and de-queue the
+      // guarded push. Creates stay conflict-free (the server keys on localId and
+      // de-duplicates identical creates), so they are still sent immediately for a
+      // fast first sync.
+      if (isOnline && !editingTx) {
         try {
-          if (editingTx) {
-            await api.put(`/transactions/${localId}`, newTx);
+          const { data } = await api.post('/transactions', newTx, {
+            headers: { 'X-Ledger-Protocol-Version': '2' },
+          });
+          if (data?.pendingReview) {
+            // Phase 0: the server durably parked this write for ledger review and
+            // did NOT apply its balance effect. Keep it queued so the durable
+            // conflict surface reports it — never silently de-queue it.
+            await refreshPendingCount();
           } else {
-            await api.post('/transactions', newTx);
+            const rev = data?.transaction?.revision;
+            await db.transactions.update(localId, {
+              synced: true,
+              ...(rev !== undefined ? { baseRevision: rev, revision: rev } : {}),
+            });
+            await db.syncQueue
+              .where({ userId: getActiveUserId(), entity: 'transactions', localId })
+              .delete();
           }
-          await db.transactions.update(localId, { synced: true });
-          await db.syncQueue.where({ entity: 'transactions', localId }).delete();
         } catch {}
       }
 
@@ -276,15 +305,16 @@ export default function DashboardPage() {
     await queueSync('transactions', entry.localId);
 
     // Revert account deduction so money returns to account balance
-    await adjustAccountBalance(entry.account || 'Cash in Hand', Number(entry.amount));
+    // Phase 4C: revert by stable localId; never spawn a phantom account.
+    await adjustAccountBalance(entry.account || 'Cash in Hand', Number(entry.amount), 'bank', {
+      accountLocalId: entry.accountLocalId,
+      allowCreate: false,
+    });
 
-    if (isOnline) {
-      try {
-        await api.delete(`/transactions/${entry.localId}`);
-        await db.transactions.update(entry.localId, { synced: true });
-        await db.syncQueue.where({ entity: 'transactions', localId: entry.localId }).delete();
-      } catch {}
-    }
+    // C7: deletes are pushed ONLY through the revision-protected sync queue
+    // (queueSync above) which sends the protocol version + expectedRevision and
+    // surfaces a recoverable conflict if the server copy has moved on. The direct
+    // DELETE was removed because it bypassed that protection and silently won.
 
     toast.info('Entry deleted');
     loadDashboardData();
@@ -307,7 +337,6 @@ export default function DashboardPage() {
             <Wallet size={18} strokeWidth={ICON_STROKE} className="finance-summary-icon" aria-hidden="true" />
             <h2>CASH SUMMARY</h2>
           </div>
-          <NotificationBell />
         </div>
 
         <div className="balance-screen" style={{ paddingTop: '8px', paddingBottom: '6px' }}>
@@ -393,6 +422,62 @@ export default function DashboardPage() {
           <div id="dayCount" className="metric-value">{stats.recordedDays}</div>
           <div className="metric-sub">Days with expense records</div>
         </div>
+      </div>
+
+      {/* 3. Today's Daily Transaction List */}
+      <div className="panel p-4" style={{ marginTop: '12px' }}>
+        <div className="finance-summary-heading-row" style={{ marginBottom: '10px' }}>
+          <div className="finance-summary-heading" style={{ marginBottom: 0 }}>
+            <Receipt size={15} strokeWidth={ICON_STROKE} className="finance-summary-icon" aria-hidden="true" />
+            <h2 style={{ fontSize: '0.78rem' }}>{formatDateGroupHeading(selectedDate)}</h2>
+          </div>
+          {dayEntries.length > 0 && (
+            <span style={{ fontSize: '0.82rem', color: '#38bdf8', fontWeight: 700 }}>
+              {fmt(dayTotal)}
+            </span>
+          )}
+        </div>
+
+        {dayEntries.length === 0 ? (
+          <div
+            id="dash-no-entries"
+            style={{
+              textAlign: 'center',
+              padding: '20px 0',
+              color: '#64748b',
+              fontSize: '0.85rem',
+            }}
+          >
+            No expenses recorded for today.{' '}
+            <button
+              type="button"
+              onClick={() => handleOpenAddExpense(selectedDate)}
+              style={{
+                background: 'none',
+                border: 'none',
+                color: '#38bdf8',
+                cursor: 'pointer',
+                fontSize: '0.85rem',
+                padding: 0,
+                textDecoration: 'underline',
+              }}
+            >
+              Add one
+            </button>
+          </div>
+        ) : (
+          <div id="dash-daily-list">
+            {dayEntries.map((item) => (
+              <TransactionRow
+                key={item.localId}
+                item={item}
+                fmt={fmt}
+                onEdit={handleStartEdit}
+                onDelete={handleDeleteEntry}
+              />
+            ))}
+          </div>
+        )}
       </div>
 
       {/* 4. Add / Edit Expense Modal */}

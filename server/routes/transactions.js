@@ -2,14 +2,15 @@ const express = require('express');
 const router = express.Router();
 const { getTransactions, createTransaction, updateTransaction, deleteTransaction, syncTransactions, purgeSeedData } = require('../controllers/transactionController');
 const { protect } = require('../middleware/auth');
+const { enforceLedgerWriteMode } = require('../middleware/ledgerWriteMode');
 
 router.use(protect);
 
 router.get('/', getTransactions);
-router.post('/', createTransaction);
-router.post('/sync', syncTransactions);
-router.post('/purge-seed', purgeSeedData);
-router.put('/:localId', updateTransaction);
-router.delete('/:localId', deleteTransaction);
+router.post('/', enforceLedgerWriteMode, createTransaction);
+router.post('/sync', enforceLedgerWriteMode, syncTransactions);
+router.post('/purge-seed', enforceLedgerWriteMode, purgeSeedData);
+router.put('/:localId', enforceLedgerWriteMode, updateTransaction);
+router.delete('/:localId', enforceLedgerWriteMode, deleteTransaction);
 
 module.exports = router;

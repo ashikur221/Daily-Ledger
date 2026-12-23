@@ -14,6 +14,7 @@ const accountRoutes = require('./routes/accounts');
 const toolRoutes = require('./routes/tools');
 const adminRoutes = require('./routes/admin');
 const syncRoutes = require('./routes/sync');
+const recoveryRoutes = require('./routes/recovery');
 const aiRoutes = require('./routes/ai');
 
 const app = express();
@@ -35,8 +36,12 @@ app.use(helmet());
 const allowedOrigins = parseAllowedOrigins(process.env.CLIENT_ORIGIN, process.env.NODE_ENV);
 app.use(cors(createCorsOptions(allowedOrigins)));
 
-// Body parsers
-app.use(express.json({ limit: '5mb' })); // 5mb for receipt images
+// Body parsers. Receipt images are stored inline as base64, so a complete
+// backup/restore payload can exceed the default API limit; the restore endpoint
+// gets a larger, still-bounded allowance.
+const parseJson = express.json({ limit: '5mb' }); // 5mb for receipt images
+const parseBackupJson = express.json({ limit: '35mb' });
+app.use((req, res, next) => (req.path === '/api/backup/import' ? parseBackupJson : parseJson)(req, res, next));
 app.use(express.urlencoded({ extended: false }));
 app.use(cookieParser());
 
@@ -66,6 +71,7 @@ app.use('/api/transactions', transactionRoutes);
 app.use('/api/accounts', accountRoutes);
 app.use('/api/tools', toolRoutes);
 app.use('/api/sync', syncRoutes);
+app.use('/api/recovery', recoveryRoutes);
 app.use('/api/ai', aiRoutes);
 app.use('/api', adminRoutes);
 

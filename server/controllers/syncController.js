@@ -1,6 +1,7 @@
 const Transaction = require('../models/Transaction');
 const Account = require('../models/Account');
 const Tool = require('../models/Tool');
+const { recordDeviceAck, DeviceAckError } = require('../services/deviceSyncService');
 
 /**
  * GET /api/sync/pull?since=<ISO_TIMESTAMP>
@@ -30,20 +31,32 @@ const pullDeltas = async (req, res) => {
 
     res.json({
       serverTime,
-      transactions: transactions.map((t) => ({
-        localId: t.localId,
-        type: t.type,
-        amount: t.amount,
-        category: t.category,
-        account: t.account,
-        toAccount: t.toAccount,
-        date: t.date,
-        note: t.note,
-        receiptImage: t.receiptImage,
-        isDeleted: t.isDeleted ? 1 : 0,
-        synced: true,
-        clientUpdatedAt: t.clientUpdatedAt || t.updatedAt,
-      })),
+      transactions: transactions.map((t) => {
+        // Phase 0: a write parked for ledger review is durable but its balance
+        // effect was deliberately NOT applied. It must never be represented as
+        // a normally applied/synced record on any other device.
+        const parked = t.ledgerStatus === 'pre_cutover_pending_review';
+        return {
+          localId: t.localId,
+          type: t.type,
+          amount: t.amount,
+          category: t.category,
+          account: t.account,
+          toAccount: t.toAccount,
+          date: t.date,
+          note: t.note,
+          receiptImage: t.receiptImage,
+          isDeleted: t.isDeleted ? 1 : 0,
+          synced: !parked,
+          ledgerStatus: t.ledgerStatus ?? 'legacy',
+          // C3: the authoritative server revision MUST be returned so the client can
+          // store it as `baseRevision` and echo it back as `expectedRevision` on the
+          // next push. Omitting it forced the client to guess (default 1) and produced
+          // spurious 409 REVISION_CONFLICT errors for any record at revision > 1.
+          revision: t.revision ?? 1,
+          clientUpdatedAt: t.clientUpdatedAt || t.updatedAt,
+        };
+      }),
       accounts: accounts.map((a) => ({
         localId: a.localId,
         name: a.name,
@@ -58,6 +71,8 @@ const pullDeltas = async (req, res) => {
         documentType: a.documentType || '',
         isDeleted: a.isDeleted ? 1 : 0,
         synced: true,
+        // C3: account revisions are preserved for the same reason as transactions.
+        revision: a.revision ?? 1,
         clientUpdatedAt: a.clientUpdatedAt || a.updatedAt,
       })),
       tools: tools.map((tool) => ({
@@ -75,4 +90,24 @@ const pullDeltas = async (req, res) => {
   }
 };
 
-module.exports = { pullDeltas };
+const deviceAck = async (req, res) => {
+  try {
+    const result = await recordDeviceAck({
+      userId: req.user._id,
+      deviceId: req.body?.deviceId,
+      protocolVersion: req.body?.protocolVersion ?? req.headers['x-ledger-protocol-version'],
+      ackSeq: req.body?.ackSeq,
+      lastSyncAt: req.body?.lastSyncAt,
+      pendingCount: req.body?.pendingCount,
+      pendingTxRefs: req.body?.pendingTxRefs,
+    });
+    res.json(result);
+  } catch (err) {
+    if (err instanceof DeviceAckError || err?.status) {
+      return res.status(err.status).json({ code: err.code, message: err.message, ...(err.extra || {}) });
+    }
+    res.status(500).json({ message: 'Error recording device acknowledgement' });
+  }
+};
+
+module.exports = { pullDeltas, deviceAck };

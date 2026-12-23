@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { Receipt, Search, X, Copy, Share2, Tag, Download, FileText, BarChart3 } from 'lucide-react';
+import { Receipt, Search, X, Copy, Share2, Tag, Download, FileText, BarChart3, Plus } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
-import { queueSync } from '../services/syncService';
+import { queueSync, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -15,7 +16,9 @@ import {
   resolveDateRange,
   isExpenseInDateRange,
   getExpenseDateKey,
+  localTodayKey,
 } from '../utils/dateFilters';
+import { sumMoney } from '../utils/money';
 import { exportExpensesToCSV, exportExpensesToPDF } from '../utils/expenseExport';
 
 const EXPENSE_CATEGORIES = [
@@ -70,12 +73,14 @@ export default function LedgerPage({ initialType = '' }) {
   const [availableAccounts, setAvailableAccounts] = useState([]);
   const [showModal, setShowModal] = useState(false);
   const [editTx, setEditTx] = useState(null);
+  // Phase 5A: guard against duplicate submits from repeated clicks/Enter.
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [form, setForm] = useState({
     title: '',
     amount: '',
     category: 'Food',
     account: 'Cash in Hand',
-    date: new Date().toISOString().split('T')[0],
+    date: localTodayKey(),
   });
 
   // Track which date accordions are open (default all or first 5 open)
@@ -99,12 +104,9 @@ export default function LedgerPage({ initialType = '' }) {
   const loadTransactions = async () => {
     setLoading(true);
     try {
-      // Load all non-deleted transactions from IndexedDB
-      const local = await db.transactions
-        .where('isDeleted')
-        .equals(0)
-        .reverse()
-        .sortBy('date');
+      // Load all non-deleted transactions for the active user from IndexedDB (C5)
+      const local = await getScopedRecords('transactions', getActiveUserId());
+      local.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
       setTransactions(local);
 
       // Load available accounts for the payment selector
@@ -116,7 +118,7 @@ export default function LedgerPage({ initialType = '' }) {
       const expensesOnly = local.filter((t) => t.type === 'expense');
       if (expensesOnly.length > 0) {
         const dates = expensesOnly
-          .map((t) => new Date(t.date).toISOString().split('T')[0])
+          .map((t) => getExpenseDateKey(t.date))
           .sort();
         setFromDate(dates[0]);
         setToDate(dates[dates.length - 1]);
@@ -126,17 +128,15 @@ export default function LedgerPage({ initialType = '' }) {
         api.get('/transactions?limit=2000').then(async ({ data }) => {
           if (data && data.transactions) {
             await db.transactions.bulkPut(
-              data.transactions.map((t) => ({
-                ...t,
-                synced: true,
-                isDeleted: t.isDeleted ? 1 : 0,
-              }))
+              data.transactions.map((t) =>
+                stampOwnership(
+                  { ...t, synced: true, isDeleted: t.isDeleted ? 1 : 0 },
+                  t.userId || getActiveUserId()
+                )
+              )
             );
-            const updated = await db.transactions
-              .where('isDeleted')
-              .equals(0)
-              .reverse()
-              .sortBy('date');
+            const updated = await getScopedRecords('transactions', getActiveUserId());
+            updated.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
             setTransactions(updated);
           }
         }).catch(() => {});
@@ -153,12 +153,12 @@ export default function LedgerPage({ initialType = '' }) {
 
   // Overall metrics
   const totalExpenseAmount = useMemo(() => {
-    return allExpenses.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    return sumMoney(allExpenses.map((t) => t.amount));
   }, [allExpenses]);
 
   const uniqueRecordedDays = useMemo(() => {
     const daySet = new Set(
-      allExpenses.map((t) => new Date(t.date).toISOString().split('T')[0])
+      allExpenses.map((t) => getExpenseDateKey(t.date)).filter(Boolean)
     );
     return daySet.size;
   }, [allExpenses]);
@@ -215,7 +215,7 @@ export default function LedgerPage({ initialType = '' }) {
   }, [allExpenses, dateRange, effectiveSearch, selectedCategory, categoryLabelMap]);
 
   const filteredTotal = useMemo(() => {
-    return filteredExpenses.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+    return sumMoney(filteredExpenses.map((tx) => tx.amount));
   }, [filteredExpenses]);
 
   const filteredUniqueDays = useMemo(() => {
@@ -279,15 +279,15 @@ export default function LedgerPage({ initialType = '' }) {
         groups[dateKey] = {
           date: dateKey,
           items: [],
-          total: 0,
         };
       }
       groups[dateKey].items.push(tx);
-      groups[dateKey].total += Number(tx.amount) || 0;
     });
 
     // Sort items within each date group chronologically, newest first
     Object.values(groups).forEach((group) => {
+      // Phase 5B: compute the daily total once after all items are collected.
+      group.total = sumMoney(group.items.map((tx) => tx.amount));
       group.items.sort((a, b) => {
         const timeA = new Date(a.clientUpdatedAt || a.createdAt || a.date).getTime() || 0;
         const timeB = new Date(b.clientUpdatedAt || b.createdAt || b.date).getTime() || 0;
@@ -447,7 +447,7 @@ export default function LedgerPage({ initialType = '' }) {
       amount: '',
       category: 'Food & drinks',
       account: defaultAcc,
-      date: dateKey || new Date().toISOString().split('T')[0],
+      date: dateKey || localTodayKey(),
     });
     setShowModal(true);
   };
@@ -459,62 +459,104 @@ export default function LedgerPage({ initialType = '' }) {
       amount: tx.amount,
       category: tx.category || 'General',
       account: tx.account || 'Cash in Hand',
-      date: new Date(tx.date).toISOString().split('T')[0],
+      date: getExpenseDateKey(tx.date),
     });
     setShowModal(true);
   };
 
   const handleSaveModal = async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const num = parseFloat(form.amount);
     if (isNaN(num) || num <= 0 || !form.title.trim()) {
       toast.error('Please enter a valid title and amount');
       return;
     }
 
-    const localId = editTx?.localId || uuidv4();
-    const chosenAccount = (form.account || 'Cash in Hand').trim();
-    const record = {
-      localId,
-      type: 'expense',
-      amount: num,
-      category: form.category || 'General',
-      account: chosenAccount,
-      date: new Date(form.date),
-      note: form.title.trim(),
-      synced: false,
-      isDeleted: 0,
-      clientUpdatedAt: new Date(),
-    };
+    setIsSubmitting(true);
+    try {
+      const localId = editTx?.localId || uuidv4();
+      const chosenAccount = (form.account || 'Cash in Hand').trim();
+      // Phase 4C: stamp the stable account localId so later references survive renames.
+      const chosenAccountId =
+        (availableAccounts || []).find(
+          (a) => String(a.name || '').toLowerCase() === chosenAccount.toLowerCase()
+        )?.localId ?? null;
+      const baseTx = {
+        localId,
+        type: 'expense',
+        amount: num,
+        category: form.category || 'General',
+        account: chosenAccount,
+        accountLocalId: chosenAccountId,
+        date: new Date(form.date),
+        note: form.title.trim(),
+        synced: false,
+        isDeleted: 0,
+        clientUpdatedAt: new Date(),
+      };
 
-    await db.transactions.put(record);
-    await queueSync('transactions', localId);
+      // C1: stamp the active owner on create; preserve the original owner on update.
+      // C7/C3: carry the authoritative base revision onto updates so the
+      // revision-protected sync queue sends the correct expectedRevision.
+      const record = editTx
+        ? preserveOwnership(
+            { ...baseTx, baseRevision: editTx.baseRevision ?? editTx.revision ?? null },
+            editTx
+          )
+        : stampOwnership(baseTx, getActiveUserId());
 
-    // Dynamic Balance Adjustment across Accounts
-    if (editTx) {
-      // Revert previous account deduction
-      await adjustAccountBalance(editTx.account || 'Cash in Hand', Number(editTx.amount));
+      await db.transactions.put(record);
+      await queueSync('transactions', localId);
+
+      // Dynamic Balance Adjustment across Accounts
+      if (editTx) {
+        // Phase 4C: revert previous deduction by stable localId; never auto-create
+        // a phantom account if the original account was renamed or deleted.
+        await adjustAccountBalance(editTx.account || 'Cash in Hand', Number(editTx.amount), 'bank', {
+          accountLocalId: editTx.accountLocalId,
+          allowCreate: false,
+        });
+      }
+      // Apply new expense deduction
+      await adjustAccountBalance(chosenAccount, -num, 'bank', { accountLocalId: chosenAccountId });
+
+      // C7: updates are pushed ONLY through the revision-protected sync queue
+      // (queueSync above). There is intentionally no direct PUT here — a stale
+      // direct write used to succeed silently (last-writer-wins) and de-queue the
+      // guarded push. Creates stay conflict-free (the server keys on localId and
+      // de-duplicates identical creates), so they are still sent immediately.
+      if (isOnline && !editTx) {
+        try {
+          const { data } = await api.post('/transactions', record, {
+            headers: { 'X-Ledger-Protocol-Version': '2' },
+          });
+          if (data?.pendingReview) {
+            // Phase 0: parked server-side for ledger review without applying its
+            // balance effect. Keep it queued so the durable conflict surface
+            // reports it — never silently de-queue it.
+            await refreshPendingCount();
+          } else {
+            const rev = data?.transaction?.revision;
+            await db.transactions.update(localId, {
+              synced: true,
+              ...(rev !== undefined ? { baseRevision: rev, revision: rev } : {}),
+            });
+            await db.syncQueue
+              .where({ userId: getActiveUserId(), entity: 'transactions', localId })
+              .delete();
+          }
+        } catch {}
+      }
+
+      await refreshPendingCount();
+      toast.success(editTx ? 'Expense updated successfully!' : 'Expense added successfully!');
+      setShowModal(false);
+      setEditTx(null);
+      loadTransactions();
+    } finally {
+      setIsSubmitting(false);
     }
-    // Apply new expense deduction
-    await adjustAccountBalance(chosenAccount, -num);
-
-    if (isOnline) {
-      try {
-        if (editTx) {
-          await api.put(`/transactions/${localId}`, record);
-        } else {
-          await api.post('/transactions', record);
-        }
-        await db.transactions.update(localId, { synced: true });
-        await db.syncQueue.where({ entity: 'transactions', localId }).delete();
-      } catch {}
-    }
-
-    await refreshPendingCount();
-    toast.success(editTx ? 'Expense updated successfully!' : 'Expense added successfully!');
-    setShowModal(false);
-    setEditTx(null);
-    loadTransactions();
   };
 
   const handleDelete = async (tx) => {
@@ -530,15 +572,16 @@ export default function LedgerPage({ initialType = '' }) {
     await queueSync('transactions', tx.localId);
 
     // Revert account deduction so money returns to account balance
-    await adjustAccountBalance(tx.account || 'Cash in Hand', Number(tx.amount));
+    // Phase 4C: revert by stable localId; never spawn a phantom account.
+    await adjustAccountBalance(tx.account || 'Cash in Hand', Number(tx.amount), 'bank', {
+      accountLocalId: tx.accountLocalId,
+      allowCreate: false,
+    });
 
-    if (isOnline) {
-      try {
-        await api.delete(`/transactions/${tx.localId}`);
-        await db.transactions.update(tx.localId, { synced: true });
-        await db.syncQueue.where({ entity: 'transactions', localId: tx.localId }).delete();
-      } catch {}
-    }
+    // C7: deletes are pushed ONLY through the revision-protected sync queue
+    // (queueSync above) which sends the protocol version + expectedRevision and
+    // surfaces a recoverable conflict if the server copy has moved on. The direct
+    // DELETE was removed because it bypassed that protection and silently won.
 
     await refreshPendingCount();
     toast.info('Expense deleted');
@@ -558,7 +601,7 @@ export default function LedgerPage({ initialType = '' }) {
 
     const filtered = allExpenses
       .filter((t) => {
-        const d = new Date(t.date).toISOString().split('T')[0];
+        const d = getExpenseDateKey(t.date);
         return d >= fromDate && d <= toDate;
       })
       .sort((a, b) => new Date(a.date) - new Date(b.date));
@@ -568,7 +611,7 @@ export default function LedgerPage({ initialType = '' }) {
       return;
     }
 
-    const total = filtered.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const total = sumMoney(filtered.map((t) => t.amount));
 
     const lines = [
       '📒 DAILY LEDGER — EXPENSE SUMMARY',
@@ -661,6 +704,19 @@ export default function LedgerPage({ initialType = '' }) {
                   : `Calculated from ${uniqueRecordedDays} recorded days`}
               </div>
             </div>
+          </div>
+
+          {/* Roadmap 5B: surface the add-expense action on the Expenses page itself. */}
+          <div className="balance-actions">
+            <button
+              type="button"
+              onClick={() => handleOpenAddForDate()}
+              className="balance-action"
+              style={{ gap: '8px' }}
+            >
+              <Plus size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              Add Expense
+            </button>
           </div>
         </div>
       </div>
@@ -1108,8 +1164,8 @@ export default function LedgerPage({ initialType = '' }) {
                 >
                   Cancel
                 </button>
-                <button type="submit" className="primary">
-                  {editTx ? 'Save Changes' : 'Add Expense'}
+                <button type="submit" className="primary" disabled={isSubmitting}>
+                  {isSubmitting ? 'Saving...' : editTx ? 'Save Changes' : 'Add Expense'}
                 </button>
               </div>
             </form>

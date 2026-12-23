@@ -163,7 +163,6 @@ const login = async (req, res) => {
     }
 
     const isMatch = await user.comparePassword(password);
-    console.log(`[AUTH] Password match result for "${cleanEmail}":`, isMatch);
     if (!isMatch) {
       return res.status(401).json({ message: 'Invalid email or password' });
     }
@@ -195,8 +194,12 @@ const login = async (req, res) => {
     }
 
     setRefreshCookie(res, refreshToken, rememberMe);
-    console.log(`[AUTH] Login successful for: "${cleanEmail}"`);
-    res.json({ accessToken, refreshToken, user: updatedUser });
+    // LOW-1 fix: refreshToken is set as an httpOnly cookie above.
+    // It is intentionally NOT returned in the response body to prevent
+    // XSS-reachable localStorage exposure. The /auth/refresh endpoint
+    // continues to return the rotated token in the body as a fallback
+    // for cookie-blocked environments (e.g. cross-site iframe contexts).
+    res.json({ accessToken, user: updatedUser });
   } catch (err) {
     console.error('Login error:', err);
     res.status(500).json({ message: 'Server error during login' });

@@ -19,13 +19,15 @@ import {
   Pencil,
 } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
-import { queueSync } from '../services/syncService';
+import { queueSync, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { recordInterAccountTransfer } from '../services/accountService';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
+import { getExpenseDateKey, localTodayKey, formatShortHumanDate } from '../utils/dateFilters';
 
 export default function AccountsPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -48,6 +50,8 @@ export default function AccountsPage() {
   const [viewingDocument, setViewingDocument] = useState(null);
   const [isUploadingDoc, setIsUploadingDoc] = useState(false);
   const [isSavingAccount, setIsSavingAccount] = useState(false);
+  // Phase 5A: guard against duplicate submits from repeated clicks/Enter.
+  const [isTransferring, setIsTransferring] = useState(false);
 
   // Statement Drawer Search
   const [statementSearch, setStatementSearch] = useState('');
@@ -58,7 +62,8 @@ export default function AccountsPage() {
     toAccount: '',
     amount: '',
     fee: '',
-    date: new Date().toISOString().split('T')[0],
+    // Phase 5A: use the user's local calendar date, not the UTC date.
+    date: localTodayKey(),
     note: '',
   });
 
@@ -89,12 +94,12 @@ export default function AccountsPage() {
   const loadAllData = async () => {
     setLoading(true);
     try {
-      // 1. Load accounts from db
-      const localAcc = await db.accounts.where('isDeleted').equals(0).toArray();
+      // 1. Load accounts for the active user from db (C5)
+      const localAcc = await getScopedRecords('accounts', getActiveUserId());
       setAccounts(localAcc);
 
-      // 2. Load all transactions
-      const txs = await db.transactions.where('isDeleted').equals(0).toArray();
+      // 2. Load all transactions for the active user
+      const txs = await getScopedRecords('transactions', getActiveUserId());
       setAllTransactions(txs);
 
       if (isOnline) {
@@ -103,13 +108,14 @@ export default function AccountsPage() {
           .then(async ({ data }) => {
             if (data?.accounts) {
               await db.accounts.bulkPut(
-                data.accounts.map((a) => ({
-                  ...a,
-                  synced: true,
-                  isDeleted: a.isDeleted ? 1 : 0,
-                }))
+                data.accounts.map((a) =>
+                  stampOwnership(
+                    { ...a, synced: true, isDeleted: a.isDeleted ? 1 : 0 },
+                    a.userId || getActiveUserId()
+                  )
+                )
               );
-              const freshAcc = await db.accounts.where('isDeleted').equals(0).toArray();
+              const freshAcc = await getScopedRecords('accounts', getActiveUserId());
               setAccounts(freshAcc);
             }
           })
@@ -211,7 +217,7 @@ export default function AccountsPage() {
       balance: acc.balance !== undefined ? String(acc.balance) : '0',
       institution: acc.institution || '',
       accountNumber: acc.accountNumber || '',
-      maturityDate: acc.maturityDate ? new Date(acc.maturityDate).toISOString().split('T')[0] : '',
+      maturityDate: acc.maturityDate ? getExpenseDateKey(acc.maturityDate) : '',
       notes: acc.notes || '',
       documentUrl: acc.documentUrl || '',
       documentName: acc.documentName || '',
@@ -335,7 +341,7 @@ export default function AccountsPage() {
     try {
       const now = new Date();
       if (editingAccount) {
-        const updated = {
+        const updated = preserveOwnership({
           ...editingAccount,
           name: cleanName,
           type: accountForm.type,
@@ -349,7 +355,7 @@ export default function AccountsPage() {
           documentType: accountForm.documentType || '',
           synced: false,
           clientUpdatedAt: now,
-        };
+        }, editingAccount);
         await db.accounts.put(updated);
         await queueSync('accounts', updated.localId, 'update', updated);
         refreshPendingCount();
@@ -359,7 +365,7 @@ export default function AccountsPage() {
         );
         toast.success(`Account "${cleanName}" updated.`);
       } else {
-        const newAcc = {
+        const newAcc = stampOwnership({
           localId: uuidv4(),
           name: cleanName,
           type: accountForm.type,
@@ -374,7 +380,7 @@ export default function AccountsPage() {
           synced: false,
           isDeleted: 0,
           clientUpdatedAt: now,
-        };
+        }, getActiveUserId());
         await db.accounts.add(newAcc);
         await queueSync('accounts', newAcc.localId, 'create', newAcc);
         refreshPendingCount();
@@ -404,7 +410,7 @@ export default function AccountsPage() {
     if (!ok) return;
 
     try {
-      const updated = { ...acc, isDeleted: 1, synced: false, clientUpdatedAt: new Date() };
+      const updated = preserveOwnership({ ...acc, isDeleted: 1, synced: false, clientUpdatedAt: new Date() }, acc);
       await db.accounts.put(updated);
       await queueSync('accounts', acc.localId, 'delete', { localId: acc.localId });
       refreshPendingCount();
@@ -430,7 +436,8 @@ export default function AccountsPage() {
       toAccount: defaultTo,
       amount: '',
       fee: '',
-      date: new Date().toISOString().split('T')[0],
+      // Phase 5A: use the user's local calendar date, not the UTC date.
+      date: localTodayKey(),
       note: '',
     });
     setShowTransferModal(true);
@@ -439,6 +446,8 @@ export default function AccountsPage() {
   // Execute Transfer
   const handleExecuteTransfer = async (e) => {
     e.preventDefault();
+    if (isTransferring) return;
+    setIsTransferring(true);
     try {
       await recordInterAccountTransfer({
         fromAccount: transferForm.fromAccount,
@@ -457,6 +466,8 @@ export default function AccountsPage() {
       await loadAllData();
     } catch (err) {
       toast.error(err.message || 'Transfer failed');
+    } finally {
+      setIsTransferring(false);
     }
   };
 
@@ -492,11 +503,9 @@ export default function AccountsPage() {
         isExpense,
         isIncome,
         displaySign: isExpense ? '−' : '+',
-        formattedDate: new Date(t.date).toLocaleDateString('en-GB', {
-          day: 'numeric',
-          month: 'short',
-          year: 'numeric',
-        }),
+        // Phase 5C: use getExpenseDateKey (timezone-safe) + formatShortHumanDate
+        // so bare YYYY-MM-DD dates are not shifted by UTC midnight parsing.
+        formattedDate: formatShortHumanDate(getExpenseDateKey(t.date)),
       };
     });
 
@@ -986,13 +995,14 @@ export default function AccountsPage() {
                 <button
                   type="submit"
                   className="primary"
+                  disabled={isTransferring}
                   style={{
                     fontWeight: 700,
                     background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
                     borderColor: '#f59e0b',
                   }}
                 >
-                  ⇄ Complete Transfer
+                  {isTransferring ? 'Processing...' : '⇄ Complete Transfer'}
                 </button>
               </div>
             </form>

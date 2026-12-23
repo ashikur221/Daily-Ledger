@@ -1,17 +1,20 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { v4 as uuidv4 } from 'uuid';
-import { ListOrdered, Receipt, Search, Tag, X } from 'lucide-react';
+import { ListOrdered, Receipt, Search, Tag, X, Plus } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
 import DateFilterBar from '../components/DateFilterBar';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
-import { queueSync } from '../services/syncService';
+import { queueSync, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
 import TransactionRow, { formatDateGroupHeading } from '../components/TransactionRow';
+import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
+import { sumMoney } from '../utils/money';
 
 const EXPENSE_CATEGORIES = [
   { value: 'Food & drinks', label: 'Food & Drinks' },
@@ -43,12 +46,15 @@ export default function TransactionsPage() {
   // Edit modal state
   const [showModal, setShowModal] = useState(false);
   const [editTx, setEditTx] = useState(null);
+  // Phase 5A: guard against duplicate submits from repeated clicks/Enter.
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [form, setForm] = useState({
     title: '',
     amount: '',
     category: 'Food & drinks',
     account: 'Cash in Hand',
-    date: new Date().toISOString().split('T')[0],
+    // Phase 4E: use the user's local calendar date, not the UTC date.
+    date: localTodayKey(),
   });
 
   // Infinite Scroll / batching
@@ -69,11 +75,8 @@ export default function TransactionsPage() {
   const loadTransactions = async () => {
     setLoading(true);
     try {
-      const local = await db.transactions
-        .where('isDeleted')
-        .equals(0)
-        .reverse()
-        .sortBy('date');
+      const local = await getScopedRecords('transactions', getActiveUserId());
+      local.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
       setTransactions(local);
 
       getAllAccounts().then((accs) => {
@@ -84,17 +87,15 @@ export default function TransactionsPage() {
         api.get('/transactions?limit=2000').then(async ({ data }) => {
           if (data && data.transactions) {
             await db.transactions.bulkPut(
-              data.transactions.map((t) => ({
-                ...t,
-                synced: true,
-                isDeleted: t.isDeleted ? 1 : 0,
-              }))
+              data.transactions.map((t) =>
+                stampOwnership(
+                  { ...t, synced: true, isDeleted: t.isDeleted ? 1 : 0 },
+                  t.userId || getActiveUserId()
+                )
+              )
             );
-            const updated = await db.transactions
-              .where('isDeleted')
-              .equals(0)
-              .reverse()
-              .sortBy('date');
+            const updated = await getScopedRecords('transactions', getActiveUserId());
+            updated.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
             setTransactions(updated);
           }
         }).catch(() => {});
@@ -130,7 +131,9 @@ export default function TransactionsPage() {
     const q = searchQuery.trim().toLowerCase();
     return allExpenses.filter((tx) => {
       if (selectedDate) {
-        const dateKey = new Date(tx.date).toISOString().split('T')[0];
+        // Phase 4E: use timezone-aware key; preserves stored bare dates and
+        // UTC-midnight ISO strings, localises genuine timestamps.
+        const dateKey = getExpenseDateKey(tx.date);
         if (dateKey !== selectedDate) return false;
       }
       const txCat = (tx.category || 'General').trim();
@@ -151,7 +154,7 @@ export default function TransactionsPage() {
   }, [allExpenses, selectedDate, selectedCategory, searchQuery, categoryLabelMap]);
 
   const filteredTotal = useMemo(() => {
-    return filteredExpenses.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+    return sumMoney(filteredExpenses.map((tx) => tx.amount));
   }, [filteredExpenses]);
 
   const hasActiveFilters = Boolean(selectedDate || selectedCategory !== 'all' || searchQuery.trim());
@@ -169,19 +172,23 @@ export default function TransactionsPage() {
   const groupedByDate = useMemo(() => {
     const groups = {};
     filteredExpenses.forEach((tx) => {
-      const dateKey = new Date(tx.date).toISOString().split('T')[0];
+      // Phase 4E: use timezone-aware key so a user in Dhaka after local midnight
+      // sees the correct local calendar date, consistent with Dashboard/Reports.
+      const dateKey = getExpenseDateKey(tx.date);
+      if (!dateKey) return; // skip transactions with unparseable dates
       if (!groups[dateKey]) {
         groups[dateKey] = {
           date: dateKey,
           items: [],
-          total: 0,
         };
       }
       groups[dateKey].items.push(tx);
-      groups[dateKey].total += Number(tx.amount) || 0;
     });
 
     Object.values(groups).forEach((group) => {
+      // Phase 5B: compute the daily total once after all items are collected so
+      // sumMoney can round a single time rather than accumulating per step.
+      group.total = sumMoney(group.items.map((tx) => tx.amount));
       group.items.sort((a, b) => {
         const timeA = new Date(a.clientUpdatedAt || a.createdAt || a.date).getTime() || 0;
         const timeB = new Date(b.clientUpdatedAt || b.createdAt || b.date).getTime() || 0;
@@ -267,6 +274,23 @@ export default function TransactionsPage() {
     };
   }, [availableAccounts, form.account]);
 
+  // Roadmap 5B: open the shared expense modal in *add* mode (no editingTx),
+  // defaulting to the caller's day (or today) and the primary non-asset account.
+  const handleOpenAddForDate = (dateKey) => {
+    setEditTx(null);
+    const defaultAcc =
+      availableAccounts.find((a) => a.type !== 'fdr' && a.type !== 'asset')?.name ||
+      'Cash in Hand';
+    setForm({
+      title: '',
+      amount: '',
+      category: 'Food & drinks',
+      account: defaultAcc,
+      date: dateKey || localTodayKey(),
+    });
+    setShowModal(true);
+  };
+
   const handleOpenEdit = (tx) => {
     setEditTx(tx);
     setForm({
@@ -274,59 +298,105 @@ export default function TransactionsPage() {
       amount: tx.amount,
       category: tx.category || 'General',
       account: tx.account || 'Cash in Hand',
-      date: new Date(tx.date).toISOString().split('T')[0],
+      // Phase 4E: extract the stored calendar date without shifting it by the
+      // viewer's UTC offset; falls back to today's local date for safety.
+      date: getExpenseDateKey(tx.date) || localTodayKey(),
     });
     setShowModal(true);
   };
 
   const handleSaveModal = async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const num = parseFloat(form.amount);
     if (isNaN(num) || num <= 0 || !form.title.trim()) {
       toast.error('Please enter a valid title and amount');
       return;
     }
 
-    const localId = editTx?.localId || uuidv4();
-    const chosenAccount = (form.account || 'Cash in Hand').trim();
-    const record = {
-      localId,
-      type: 'expense',
-      amount: num,
-      category: form.category || 'General',
-      account: chosenAccount,
-      date: new Date(form.date),
-      note: form.title.trim(),
-      synced: false,
-      isDeleted: 0,
-      clientUpdatedAt: new Date(),
-    };
+    setIsSubmitting(true);
+    try {
+      const localId = editTx?.localId || uuidv4();
+      const chosenAccount = (form.account || 'Cash in Hand').trim();
+      // Phase 4C: stamp the stable account localId so later references (and the
+      // reversal) never depend on a name that may be renamed or duplicated.
+      const chosenAccountId =
+        (availableAccounts || []).find(
+          (a) => String(a.name || '').toLowerCase() === chosenAccount.toLowerCase()
+        )?.localId ?? null;
+      const baseTx = {
+        localId,
+        type: 'expense',
+        amount: num,
+        category: form.category || 'General',
+        account: chosenAccount,
+        accountLocalId: chosenAccountId,
+        date: new Date(form.date),
+        note: form.title.trim(),
+        synced: false,
+        isDeleted: 0,
+        clientUpdatedAt: new Date(),
+      };
 
-    await db.transactions.put(record);
-    await queueSync('transactions', localId);
+      // C1: stamp the active owner on create; preserve the original owner on update.
+      // C7/C3: carry the authoritative base revision onto updates so the
+      // revision-protected sync queue sends the correct expectedRevision.
+      const record = editTx
+        ? preserveOwnership(
+            { ...baseTx, baseRevision: editTx.baseRevision ?? editTx.revision ?? null },
+            editTx
+          )
+        : stampOwnership(baseTx, getActiveUserId());
 
-    if (editTx) {
-      await adjustAccountBalance(editTx.account || 'Cash in Hand', Number(editTx.amount));
+      await db.transactions.put(record);
+      await queueSync('transactions', localId);
+
+      if (editTx) {
+        // Phase 4C: revert by stable localId and never auto-create a phantom
+        // account when the original account was renamed or deleted.
+        await adjustAccountBalance(editTx.account || 'Cash in Hand', Number(editTx.amount), 'bank', {
+          accountLocalId: editTx.accountLocalId,
+          allowCreate: false,
+        });
+      }
+      await adjustAccountBalance(chosenAccount, -num, 'bank', { accountLocalId: chosenAccountId });
+
+      // C7: updates are pushed ONLY through the revision-protected sync queue
+      // (queueSync above). There is intentionally no direct PUT here — a stale
+      // direct write used to succeed silently (last-writer-wins) and de-queue the
+      // guarded push. Creates stay conflict-free (the server keys on localId and
+      // de-duplicates identical creates), so they are still sent immediately.
+      if (isOnline && !editTx) {
+        try {
+          const { data } = await api.post('/transactions', record, {
+            headers: { 'X-Ledger-Protocol-Version': '2' },
+          });
+          if (data?.pendingReview) {
+            // Phase 0: parked server-side for ledger review without applying its
+            // balance effect. Keep it queued so the durable conflict surface
+            // reports it — never silently de-queue it.
+            await refreshPendingCount();
+          } else {
+            const rev = data?.transaction?.revision;
+            await db.transactions.update(localId, {
+              synced: true,
+              ...(rev !== undefined ? { baseRevision: rev, revision: rev } : {}),
+            });
+            await db.syncQueue
+              .where({ userId: getActiveUserId(), entity: 'transactions', localId })
+              .delete();
+          }
+        } catch {}
+      }
+
+      await refreshPendingCount();
+      toast.success(editTx ? 'Expense updated successfully!' : 'Expense added successfully!');
+      setShowModal(false);
+      setEditTx(null);
+      loadTransactions();
+    } finally {
+      setIsSubmitting(false);
     }
-    await adjustAccountBalance(chosenAccount, -num);
-
-    if (isOnline) {
-      try {
-        if (editTx) {
-          await api.put(`/transactions/${localId}`, record);
-        } else {
-          await api.post('/transactions', record);
-        }
-        await db.transactions.update(localId, { synced: true });
-        await db.syncQueue.where({ entity: 'transactions', localId }).delete();
-      } catch {}
-    }
-
-    await refreshPendingCount();
-    toast.success(editTx ? 'Expense updated successfully!' : 'Expense added successfully!');
-    setShowModal(false);
-    setEditTx(null);
-    loadTransactions();
   };
 
   const handleDelete = async (tx) => {
@@ -340,15 +410,17 @@ export default function TransactionsPage() {
 
     await db.transactions.update(tx.localId, { isDeleted: 1, synced: false });
     await queueSync('transactions', tx.localId);
-    await adjustAccountBalance(tx.account || 'Cash in Hand', Number(tx.amount));
+    // Phase 4C: revert by stable localId; never spawn a phantom account if the
+    // original account was renamed or deleted.
+    await adjustAccountBalance(tx.account || 'Cash in Hand', Number(tx.amount), 'bank', {
+      accountLocalId: tx.accountLocalId,
+      allowCreate: false,
+    });
 
-    if (isOnline) {
-      try {
-        await api.delete(`/transactions/${tx.localId}`);
-        await db.transactions.update(tx.localId, { synced: true });
-        await db.syncQueue.where({ entity: 'transactions', localId: tx.localId }).delete();
-      } catch {}
-    }
+    // C7: deletes are pushed ONLY through the revision-protected sync queue
+    // (queueSync above) which sends the protocol version + expectedRevision and
+    // surfaces a recoverable conflict if the server copy has moved on. The direct
+    // DELETE was removed because it bypassed that protection and silently won.
 
     await refreshPendingCount();
     toast.info('Expense deleted');
@@ -373,6 +445,16 @@ export default function TransactionsPage() {
                 : `Chronological expense history grouped by date (${allExpenses.length} entries).`}
             </p>
           </div>
+          {/* Roadmap 5B: add-entry action reachable straight from the Transaction List. */}
+          <button
+            type="button"
+            className="primary"
+            onClick={() => handleOpenAddForDate()}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+          >
+            <Plus size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            <span>Add Expense</span>
+          </button>
         </div>
 
         <DateFilterBar selectedDate={selectedDate} onChangeDate={setSelectedDate} />
@@ -632,8 +714,8 @@ export default function TransactionsPage() {
                 >
                   Cancel
                 </button>
-                <button type="submit" className="primary">
-                  {editTx ? 'Save Changes' : 'Add Expense'}
+                <button type="submit" className="primary" disabled={isSubmitting}>
+                  {isSubmitting ? 'Saving...' : editTx ? 'Save Changes' : 'Add Expense'}
                 </button>
               </div>
             </form>

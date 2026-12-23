@@ -67,6 +67,29 @@ const accountSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    revision: {
+      type: Number,
+      default: 1,
+      min: 1,
+    },
+    balanceMode: {
+      type: String,
+      enum: ['snapshot', 'ledger_derived', 'quarantined'],
+      default: 'snapshot',
+    },
+    openingBalance: {
+      type: Number,
+      default: null,
+    },
+    ledgerCutoverAt: {
+      type: Date,
+      default: null,
+    },
+    ledgerSeq: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
   },
   { timestamps: true }
 );

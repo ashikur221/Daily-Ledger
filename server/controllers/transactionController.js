@@ -1,5 +1,15 @@
 const Transaction = require('../models/Transaction');
 const Account = require('../models/Account');
+const { applyAtomicTransaction, ConflictError } = require('../services/balanceLedgerService');
+const { parseProtocolVersion } = require('../middleware/ledgerWriteMode');
+const { isSafeMoney } = require('../services/money');
+
+// Phase 4D: a monetary amount must be a finite, non-negative, safe number. An
+// Infinity/NaN/absurd value is rejected at the boundary instead of being stored
+// and allowed to poison a balance.
+function isRejectedAmount(value) {
+  return !isSafeMoney(value) || Number(value) < 0;
+}
 
 // GET /api/transactions
 // Query: ?page=1&limit=50&type=expense&account=bKash&startDate=&endDate=&search=
@@ -38,21 +48,40 @@ const getTransactions = async (req, res) => {
 // POST /api/transactions
 const createTransaction = async (req, res) => {
   try {
-    const { localId, type, amount, category, account, toAccount, date, note, receiptImage, clientUpdatedAt } = req.body;
+    const { localId, type, amount, date } = req.body;
 
     if (!localId || !type || amount === undefined || !date) {
       return res.status(400).json({ message: 'localId, type, amount, and date are required' });
     }
 
-    // Upsert by userId + localId (idempotent — safe to call multiple times on retry)
-    const transaction = await Transaction.findOneAndUpdate(
-      { userId: req.user._id, localId },
-      { $set: { type, amount, category, account, toAccount, date, note, receiptImage, clientUpdatedAt, isDeleted: false } },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+    if (isRejectedAmount(amount)) {
+      return res.status(400).json({ message: 'amount must be a finite, non-negative number' });
+    }
 
-    res.status(201).json({ transaction });
+    const { transaction, pendingReview } = await applyAtomicTransaction({
+      userId: req.user._id,
+      txData: req.body,
+      operation: 'create',
+      protocolVersion: parseProtocolVersion(req),
+      deviceId: req.headers['x-device-id'] || req.body?.deviceId || null,
+    });
+
+    // Phase 0: a parked write is durable but its balance effect was intentionally
+    // not applied. Report that explicitly so no caller can mistake it for applied.
+    res.status(201).json({
+      transaction,
+      pendingReview: Boolean(pendingReview),
+      ledgerStatus: transaction?.ledgerStatus,
+    });
   } catch (err) {
+    if (err instanceof ConflictError || err?.status === 409) {
+      return res.status(409).json({
+        code: err.code,
+        message: err.message,
+        serverRecord: err.serverRecord,
+        serverRevision: err.serverRevision,
+      });
+    }
     console.error('Create transaction error:', err);
     res.status(500).json({ message: 'Error creating transaction' });
   }
@@ -62,18 +91,40 @@ const createTransaction = async (req, res) => {
 const updateTransaction = async (req, res) => {
   try {
     const { localId } = req.params;
-    const updates = req.body;
+    const updates = { ...req.body };
+    const expectedRevision = updates.expectedRevision;
     delete updates.userId; // never allow changing owner
+    delete updates.expectedRevision;
+    delete updates.revision;
 
-    const transaction = await Transaction.findOneAndUpdate(
-      { userId: req.user._id, localId },
-      { $set: { ...updates, clientUpdatedAt: new Date() } },
-      { new: true }
-    );
+    if (updates.amount !== undefined && isRejectedAmount(updates.amount)) {
+      return res.status(400).json({ message: 'amount must be a finite, non-negative number' });
+    }
 
-    if (!transaction) return res.status(404).json({ message: 'Transaction not found' });
+    const existing = await Transaction.findOne({ userId: req.user._id, localId });
+    if (!existing) return res.status(404).json({ message: 'Transaction not found' });
+
+    const { transaction } = await applyAtomicTransaction({
+      userId: req.user._id,
+      txData: { ...updates, localId },
+      operation: 'update',
+      expectedRevision,
+      // C7: forward the negotiated protocol version so legacy (v1) clients that
+      // omit expectedRevision keep working, while v2 clients still get full
+      // optimistic-concurrency enforcement (expectedRevision required).
+      protocolVersion: parseProtocolVersion(req),
+    });
+
     res.json({ transaction });
   } catch (err) {
+    if (err instanceof ConflictError || err?.status === 409) {
+      return res.status(409).json({
+        code: err.code,
+        message: err.message,
+        serverRecord: err.serverRecord,
+        serverRevision: err.serverRevision,
+      });
+    }
     res.status(500).json({ message: 'Error updating transaction' });
   }
 };
@@ -82,22 +133,37 @@ const updateTransaction = async (req, res) => {
 const deleteTransaction = async (req, res) => {
   try {
     const { localId } = req.params;
+    const expectedRevision = req.body?.expectedRevision ?? req.query?.expectedRevision;
 
-    const transaction = await Transaction.findOneAndUpdate(
-      { userId: req.user._id, localId },
-      { $set: { isDeleted: true } },
-      { new: true }
-    );
+    const existing = await Transaction.findOne({ userId: req.user._id, localId });
+    if (!existing) return res.status(404).json({ message: 'Transaction not found' });
 
-    if (!transaction) return res.status(404).json({ message: 'Transaction not found' });
-    res.json({ message: 'Transaction deleted' });
+    const { transaction } = await applyAtomicTransaction({
+      userId: req.user._id,
+      txData: { localId },
+      operation: 'delete',
+      expectedRevision,
+      // C7: same backward-compatibility contract as updateTransaction — legacy
+      // v1 deletes without expectedRevision must not be rejected.
+      protocolVersion: parseProtocolVersion(req),
+    });
+
+    res.json({ message: 'Transaction deleted', transaction });
   } catch (err) {
+    if (err instanceof ConflictError || err?.status === 409) {
+      return res.status(409).json({
+        code: err.code,
+        message: err.message,
+        serverRecord: err.serverRecord,
+        serverRevision: err.serverRevision,
+      });
+    }
     res.status(500).json({ message: 'Error deleting transaction' });
   }
 };
 
 // POST /api/transactions/sync
-// Accepts an array of local records; upserts each one — used for offline sync flush
+// Accepts an array of local records; atomically upserts each one — used for offline sync flush
 const syncTransactions = async (req, res) => {
   try {
     const { records } = req.body; // array of transaction objects
@@ -105,23 +171,61 @@ const syncTransactions = async (req, res) => {
       return res.status(400).json({ message: 'records array is required' });
     }
 
-    const results = await Promise.allSettled(
-      records.map(async (r) => {
-        const { localId, type, amount, category, account, toAccount, date, note, receiptImage, clientUpdatedAt, isDeleted } = r;
-        return Transaction.findOneAndUpdate(
-          { userId: req.user._id, localId },
-          { $set: { type, amount, category, account, toAccount, date, note, receiptImage, clientUpdatedAt, isDeleted: isDeleted || false } },
-          { upsert: true, new: true, setDefaultsOnInsert: true }
-        );
-      })
-    );
+    const synced = [];
+    const syncedItems = [];
+    const conflicts = [];
+    // Phase 0: writes the server durably stored but deliberately did NOT apply
+    // (parked for ledger review). They must never be reported as `synced`.
+    const pendingReview = [];
+    let failed = 0;
 
-    const synced = results.filter((r) => r.status === 'fulfilled').map((r) => r.value.localId);
-    const failed = results.filter((r) => r.status === 'rejected').length;
+    const protocolVersion = parseProtocolVersion(req);
+    const deviceId = req.headers['x-device-id'] || req.body?.deviceId || null;
 
-    res.json({ synced, failed, total: records.length });
+    for (const r of records) {
+      try {
+        const { transaction, revision, deduplicated, pendingReview: isParked } = await applyAtomicTransaction({
+          userId: req.user._id,
+          txData: r,
+          operation: r.isDeleted ? 'delete' : 'upsert',
+          expectedRevision: r.expectedRevision,
+          protocolVersion,
+          deviceId,
+        });
+        if (transaction) {
+          if (isParked) {
+            pendingReview.push({
+              localId: transaction.localId,
+              code: 'PENDING_LEDGER_REVIEW',
+              serverRevision: revision ?? transaction.revision,
+              serverRecord: transaction,
+            });
+          } else {
+            synced.push(transaction.localId);
+            syncedItems.push({
+              localId: transaction.localId,
+              revision: revision ?? transaction.revision,
+              deduplicated: Boolean(deduplicated),
+              serverRecord: transaction,
+              ledgerStatus: transaction.ledgerStatus,
+            });
+          }
+        }
+      } catch (err) {
+        failed += 1;
+        if (err instanceof ConflictError || err?.status === 409) {
+          conflicts.push({
+            localId: r.localId,
+            code: err.code,
+            serverRevision: err.serverRevision,
+            serverRecord: err.serverRecord,
+          });
+        }
+      }
+    }
+
+    res.json({ synced, syncedItems, failed, conflicts, pendingReview });
   } catch (err) {
-    console.error('Sync error:', err);
     res.status(500).json({ message: 'Sync error' });
   }
 };

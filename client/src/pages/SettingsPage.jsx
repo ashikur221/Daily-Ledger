@@ -4,9 +4,22 @@ import { ICON_STROKE } from '../components/AppIcons';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
-import db from '../db/localDb';
 import api from '../services/api';
-import { syncTwoWay, flushSyncQueue, clearLocalUserData } from '../services/syncService';
+import { syncTwoWay, flushSyncQueue, getActiveUserId } from '../services/syncService';
+import { restoreLocalBackup } from '../services/localRestoreService';
+import { buildLocalBackupEnvelope, LocalExportError } from '../services/localExportService';
+import ParkedWritesPanel from '../components/ParkedWritesPanel';
+
+// Trigger a client-side file download of a JSON object — no server round trip.
+function downloadJson(payload, filename) {
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 export default function SettingsPage() {
   const { user, logout, isOnline, refreshPendingCount } = useAuth();
@@ -26,10 +39,9 @@ export default function SettingsPage() {
     setSyncLoading(true);
     try {
       await flushSyncQueue().catch(() => {});
-      const pending = await db.syncQueue.count();
-      if (pending === 0) {
-        await clearLocalUserData();
-      }
+      // A forced full pull ignores the local sync cursor, so the active identity
+      // is kept bound instead of being cleared mid-operation (C2). Clearing it
+      // here would leave the following scoped pull with no owner.
       const res = await syncTwoWay(true);
       if (refreshPendingCount) refreshPendingCount();
       toast.success(`Synced all ${res.pulled} records from cloud!`);
@@ -44,42 +56,29 @@ export default function SettingsPage() {
   const handleExport = async () => {
     setExportLoading(true);
     try {
-      // 1. Gather all local IndexedDB records
-      const [localTx, localAcc, localTools] = await Promise.all([
-        db.transactions.where('isDeleted').equals(0).toArray(),
-        db.accounts.where('isDeleted').equals(0).toArray(),
-        db.tools.where('isDeleted').equals(0).toArray(),
-      ]);
-
-      // 2. If online, fetch full cloud dump to ensure 100% complete migration
-      let payload = {
-        exportedAt: new Date().toISOString(),
-        userEmail: user?.email,
-        version: '3.0',
-        transactions: localTx,
-        accounts: localAcc,
-        tools: localTools,
-      };
+      const filename = `daily-ledger-backup-${new Date().toISOString().slice(0, 10)}.json`;
 
       if (isOnline) {
-        try {
-          const { data } = await api.get('/backup/export');
-          if (data && data.transactions) {
-            payload = data;
-          }
-        } catch {}
+        // The server export is the authoritative, complete, checksummed snapshot
+        // (see server/services/backupFormat.js for the format contract). The
+        // client no longer builds its own divergent `version: '3.0'` payload.
+        const { data } = await api.get('/backup/export');
+        downloadJson(data, filename);
+        toast.success('Verified cloud backup downloaded successfully!');
+      } else {
+        // Offline: build the SAME authoritative envelope from the local
+        // IndexedDB store (the Phase 3C client format mirror), scoped strictly
+        // to the active user and verified with the same checksum contract before
+        // it is handed to the user. No server connection is required.
+        const envelope = await buildLocalBackupEnvelope({ userId: getActiveUserId(), userEmail: user?.email });
+        downloadJson(envelope, filename);
+        toast.success('Offline backup downloaded from this device.');
       }
-
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `daily-ledger-full-backup-${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      toast.success('Full cloud & local backup downloaded successfully!');
     } catch (err) {
-      toast.error('Export failed: ' + (err.response?.data?.message || err.message));
+      const details = err.response?.data?.details || err.details;
+      const reason = details?.reason || (err instanceof LocalExportError ? err.code : undefined);
+      const suffix = reason ? ` (${reason})` : '';
+      toast.error('Export failed: ' + (err.response?.data?.message || err.message) + suffix);
     } finally {
       setExportLoading(false);
     }
@@ -95,8 +94,8 @@ export default function SettingsPage() {
     const ok = await confirm({
       title: isReplace ? 'Replace All Ledger Data' : 'Merge Backup Records',
       message: isReplace
-        ? '⚠️ WARNING: Replace mode will overwrite your current ledger and replace all transactions, accounts, and tools with the backup data. Are you sure you want to proceed?'
-        : 'Import will MERGE all records from the backup file into your existing ledger. Continue?',
+        ? 'WARNING: Replace is destructive. The server first takes a verified pre-restore safety snapshot, then replaces all your transactions, accounts, tools and balance-ledger history with this backup. Continue?'
+        : 'Import will MERGE this backup into your existing ledger. Existing records are preserved and a newer server revision is never overwritten. Continue?',
       confirmText: isReplace ? 'Replace Everything' : 'Merge Records',
       danger: isReplace,
     });
@@ -105,86 +104,72 @@ export default function SettingsPage() {
     setImportLoading(true);
     try {
       const text = await importFile.text();
-      const json = JSON.parse(text);
-
-      const transactions = Array.isArray(json.transactions)
-        ? json.transactions
-        : Array.isArray(json)
-        ? json
-        : [];
-      const accounts = Array.isArray(json.accounts) ? json.accounts : [];
-      const tools = Array.isArray(json.tools) ? json.tools : [];
-
-      if (transactions.length === 0 && accounts.length === 0 && tools.length === 0) {
-        throw new Error('No valid financial records found in this JSON file.');
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new Error('This file is not valid JSON.');
       }
 
-      // 1. If online, send directly to MongoDB Atlas for cloud persistence
-      let serverRes = null;
+      // The server is the authority for restore: the file must be a complete
+      // `daily-ledger-backup` envelope (format/schemaVersion/checksum). The
+      // server validates it, then merges or replaces inside one transaction and
+      // reports explicit per-record outcomes — the client never decides what is
+      // written to the cloud.
+      if (!json || json.format !== 'daily-ledger-backup') {
+        throw new Error('This file is not a Daily Ledger backup (missing the "daily-ledger-backup" format marker).');
+      }
+
+      const uid = getActiveUserId();
+
+      // 1. Online: the server is the authority — it validates the envelope,
+      //    merges or replaces the cloud copy atomically and reports explicit
+      //    per-record outcomes. Only after that is server acceptance proven, so
+      //    only then may the local mirror be marked `synced`.
+      let serverOutcome = null;
       if (isOnline) {
         const { data } = await api.post('/backup/import', {
-          transactions,
-          accounts,
-          tools,
+          backup: json,
           mode: importMode,
+          confirm: isReplace,
         });
-        serverRes = data;
+        serverOutcome = data.outcome;
       }
 
-      // 2. Update local IndexedDB (Dexie)
-      if (importMode === 'replace') {
-        await Promise.all([
-          db.transactions.clear(),
-          db.accounts.clear(),
-          db.tools.clear(),
-          db.syncQueue.clear(),
-        ]);
-      }
+      // 2. Local IndexedDB (Dexie) restore for the active user only. This is the
+      //    OFFLINE-SAFE path: it re-verifies the envelope checksum, ownership,
+      //    record relationships and financial integrity, then merges/replaces
+      //    inside ONE Dexie transaction. Imported rows are written `synced:
+      //    false` (and queued as pending uploads) unless the server already
+      //    accepted this backup, and no other user's data, no `syncQueue`/
+      //    `syncConflicts`/notification row is ever cleared.
+      const localOutcome = await restoreLocalBackup({
+        envelope: json,
+        mode: importMode,
+        confirm: isReplace,
+        userId: uid,
+        serverAccepted: serverOutcome != null,
+      });
 
-      // Put records locally with synced flag
-      if (transactions.length > 0) {
-        await db.transactions.bulkPut(
-          transactions.map((t) => ({
-            ...t,
-            localId: t.localId || t.id || t._id?.toString(),
-            synced: true,
-            isDeleted: t.isDeleted ? 1 : 0,
-          }))
-        );
-      }
-
-      if (accounts.length > 0) {
-        await db.accounts.bulkPut(
-          accounts.map((a) => ({
-            ...a,
-            localId: a.localId || a.id || a._id?.toString(),
-            synced: true,
-            isDeleted: a.isDeleted ? 1 : 0,
-          }))
-        );
-      }
-
-      if (tools.length > 0) {
-        await db.tools.bulkPut(
-          tools.map((tl) => ({
-            ...tl,
-            localId: tl.localId || tl.id || tl._id?.toString(),
-            synced: true,
-            isDeleted: tl.isDeleted ? 1 : 0,
-          }))
-        );
-      }
+      const outcome = serverOutcome || localOutcome;
 
       // Dispatch global refresh event so all open pages reload data
-      window.dispatchEvent(new CustomEvent('daily_ledger:data_updated', { detail: { pulled: transactions.length } }));
+      window.dispatchEvent(new CustomEvent('daily_ledger:data_updated', { detail: { pulled: outcome.totals?.inserted || 0 } }));
 
+      const t = outcome.totals || {};
+      const skipped = (t.skippedNewer || 0) + (t.conflicts || 0);
       toast.success(
-        `Restore successful! Restored ${transactions.length} transactions, ${accounts.length} accounts, and ${tools.length} debts/loans into local & cloud databases.`
+        `Restore complete (${isReplace ? 'replace' : 'merge'}): ${t.inserted || 0} added, ${t.updated || 0} updated, ` +
+          `${t.unchanged || 0} unchanged${skipped ? `, ${skipped} left untouched` : ''}.` +
+          (serverOutcome ? '' : ' Reconnect to upload the restored records to the cloud.')
       );
       setImportFile(null);
     } catch (err) {
       console.error(err);
-      toast.error('Import failed: ' + (err.response?.data?.message || err.message));
+      const details = err.response?.data?.details || err.details;
+      const reason = details?.reason || (err.name === 'LocalRestoreError' ? err.code : undefined);
+      const suffix = reason ? ` (${reason})` : '';
+      toast.error('Import failed: ' + (err.response?.data?.message || err.message) + suffix);
     } finally {
       setImportLoading(false);
     }
@@ -336,6 +321,9 @@ export default function SettingsPage() {
         </div>
       </div>
 
+      {/* Sync Recovery — server-side parked writes (Batch 4 / F5) */}
+      <ParkedWritesPanel />
+
       {/* 3. Invite Family Member (Admin Only) */}
       {user?.role === 'admin' && (
         <div className="panel" style={{ padding: '24px', borderRadius: '16px', background: '#050608', border: '1px solid #1a202c' }}>
@@ -467,13 +455,13 @@ export default function SettingsPage() {
           Cloud Data Backup & Restore
         </h2>
         <p style={{ fontSize: '0.82rem', color: '#94a3b8', marginTop: '6px', lineHeight: 1.5 }}>
-          Export a complete, encrypted JSON copy of all transactions, accounts, and loan records to keep safely outside your browser.
+          Export a complete, verified JSON copy of all your transactions, accounts, loans and balance-ledger records to keep safely outside your browser. Works online (from the cloud) or offline (from this device's local store). Backups are not encrypted — store the downloaded file securely.
         </p>
 
         <div style={{ marginTop: '16px', display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
           <button
             onClick={handleExport}
-            disabled={exportLoading || !isOnline}
+            disabled={exportLoading}
             className="secondary"
             style={{
               height: '44px',
@@ -481,13 +469,13 @@ export default function SettingsPage() {
               borderRadius: '10px',
               fontWeight: 600,
               fontSize: '0.88rem',
-              cursor: isOnline ? 'pointer' : 'not-allowed',
+              cursor: exportLoading ? 'not-allowed' : 'pointer',
               display: 'inline-flex',
               alignItems: 'center',
               gap: '8px',
             }}
           >
-            {exportLoading ? 'Exporting...' : '⬇ Export Full Backup (JSON)'}
+            {exportLoading ? 'Exporting...' : isOnline ? '⬇ Export Full Backup (JSON)' : '⬇ Export Offline Backup (JSON)'}
           </button>
         </div>
 

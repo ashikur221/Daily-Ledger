@@ -1,5 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
+import { getActiveUserId } from '../services/syncService';
+import { isUsableUserId, normalizeUserId, stampOwnership } from '../db/userScope';
 
 const NOTIF_SETTINGS_KEY = 'daily_ledger_smart_notifs';
 
@@ -68,7 +70,7 @@ function pickTxSnapshot(tx) {
  * enriched with notification type and related transaction metadata.
  */
 export async function buildPersonalizedNotifications() {
-  const txs = await db.transactions.where('isDeleted').equals(0).toArray();
+  const txs = await getScopedRecords('transactions', getActiveUserId());
   const expenses = txs.filter((t) => t.type === 'expense' && t.category !== 'Banking');
   const incomes = txs.filter((t) => t.type === 'income' && t.category !== 'Banking');
 
@@ -210,9 +212,17 @@ export async function buildPersonalizedNotifications() {
 export async function saveNotificationRecord(input) {
   if (!input || !input.title) return null;
 
+  // Fail closed: never persist an ownerless notification.
+  const myUserId = normalizeUserId(getActiveUserId());
+  if (!isUsableUserId(myUserId)) return null;
+
   if (input.dedupeKey) {
     try {
-      const existing = await db.notifications.where('dedupeKey').equals(input.dedupeKey).first();
+      const existing = await db.notifications
+        .where('dedupeKey')
+        .equals(input.dedupeKey)
+        .filter((n) => n.userId === myUserId)
+        .first();
       if (existing) {
         return existing;
       }
@@ -220,7 +230,7 @@ export async function saveNotificationRecord(input) {
   }
 
   const id = input.id || uuidv4();
-  const record = {
+  const record = stampOwnership({
     id,
     title: String(input.title),
     body: String(input.body || input.description || ''),
@@ -231,7 +241,7 @@ export async function saveNotificationRecord(input) {
     dedupeKey: input.dedupeKey || `manual-${id}`,
     relatedTransactionId: input.relatedTransactionId || null,
     relatedTransaction: input.relatedTransaction || null,
-  };
+  }, myUserId);
 
   await db.notifications.put(record);
   emitNotificationsUpdated();
@@ -239,8 +249,10 @@ export async function saveNotificationRecord(input) {
 }
 
 export async function getAllNotifications() {
+  const myUserId = normalizeUserId(getActiveUserId());
+  if (!isUsableUserId(myUserId)) return [];
   try {
-    const items = await db.notifications.toArray();
+    const items = await db.notifications.where('userId').equals(myUserId).toArray();
     return items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   } catch {
     return [];
@@ -248,8 +260,10 @@ export async function getAllNotifications() {
 }
 
 export async function getUnreadCount() {
+  const myUserId = normalizeUserId(getActiveUserId());
+  if (!isUsableUserId(myUserId)) return 0;
   try {
-    return await db.notifications.where('isRead').equals(0).count();
+    return await db.notifications.where('userId').equals(myUserId).filter((n) => !n.isRead).count();
   } catch {
     return 0;
   }
@@ -257,8 +271,11 @@ export async function getUnreadCount() {
 
 export async function getNotificationById(id) {
   if (!id) return null;
+  const myUserId = normalizeUserId(getActiveUserId());
+  if (!isUsableUserId(myUserId)) return null;
   try {
-    return (await db.notifications.get(id)) || null;
+    const item = await db.notifications.get(id);
+    return item && item.userId === myUserId ? item : null;
   } catch {
     return null;
   }
@@ -266,7 +283,11 @@ export async function getNotificationById(id) {
 
 export async function markNotificationAsRead(id, isRead = true) {
   if (!id) return false;
+  const myUserId = normalizeUserId(getActiveUserId());
+  if (!isUsableUserId(myUserId)) return false;
   try {
+    const item = await db.notifications.get(id);
+    if (!item || item.userId !== myUserId) return false;
     await db.notifications.update(id, {
       isRead: isRead ? 1 : 0,
       readAt: isRead ? new Date().toISOString() : null,
@@ -279,8 +300,14 @@ export async function markNotificationAsRead(id, isRead = true) {
 }
 
 export async function markAllNotificationsAsRead() {
+  const myUserId = normalizeUserId(getActiveUserId());
+  if (!isUsableUserId(myUserId)) return 0;
   try {
-    const unread = await db.notifications.where('isRead').equals(0).toArray();
+    const unread = await db.notifications
+      .where('userId')
+      .equals(myUserId)
+      .filter((n) => !n.isRead)
+      .toArray();
     if (unread.length === 0) return 0;
     const nowIso = new Date().toISOString();
     await db.notifications.bulkPut(
@@ -295,7 +322,11 @@ export async function markAllNotificationsAsRead() {
 
 export async function deleteNotification(id) {
   if (!id) return false;
+  const myUserId = normalizeUserId(getActiveUserId());
+  if (!isUsableUserId(myUserId)) return false;
   try {
+    const item = await db.notifications.get(id);
+    if (!item || item.userId !== myUserId) return false;
     await db.notifications.delete(id);
     emitNotificationsUpdated();
     return true;
@@ -305,8 +336,14 @@ export async function deleteNotification(id) {
 }
 
 export async function clearAllNotifications() {
+  const myUserId = normalizeUserId(getActiveUserId());
+  if (!isUsableUserId(myUserId)) return false;
   try {
-    await db.notifications.clear();
+    // Delete only the active user's notifications; never touch other users' rows.
+    const keys = await db.notifications.where('userId').equals(myUserId).primaryKeys();
+    if (keys.length > 0) {
+      await db.notifications.bulkDelete(keys);
+    }
     emitNotificationsUpdated();
     return true;
   } catch {
@@ -324,7 +361,10 @@ export async function syncSmartAlertTriggers() {
     const todayKey = getLocalDateKey(now);
     const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
     const list = await buildPersonalizedNotifications();
-    const totalCount = await db.notifications.count();
+    const myUserId = normalizeUserId(getActiveUserId());
+    const totalCount = isUsableUserId(myUserId)
+      ? await db.notifications.where('userId').equals(myUserId).count()
+      : 0;
 
     if (totalCount === 0 && list.length > 0) {
       await saveNotificationRecord({

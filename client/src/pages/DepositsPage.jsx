@@ -16,13 +16,16 @@ import {
 import { ICON_STROKE } from '../components/AppIcons';
 import DateFilterBar from '../components/DateFilterBar';
 import { formatDateGroupHeading, getTransactionTime } from '../components/TransactionRow';
-import db from '../db/localDb';
+import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
-import { queueSync } from '../services/syncService';
+import { queueSync, getActiveUserId } from '../services/syncService';
+import { stampOwnership, preserveOwnership } from '../db/userScope';
 import { adjustAccountBalance, getAllAccounts } from '../services/accountService';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
+import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
+import { sumMoney } from '../utils/money';
 
 export default function DepositsPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -39,7 +42,7 @@ export default function DepositsPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Form State
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = localTodayKey();
   const [incomeForm, setIncomeForm] = useState({
     date: todayStr,
     source: '',
@@ -60,11 +63,8 @@ export default function DepositsPage() {
   const loadDeposits = async () => {
     setLoading(true);
     try {
-      const local = await db.transactions
-        .where('isDeleted')
-        .equals(0)
-        .reverse()
-        .sortBy('date');
+      const local = await getScopedRecords('transactions', getActiveUserId());
+      local.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
       setTransactions(local);
 
       // Load available accounts
@@ -78,17 +78,15 @@ export default function DepositsPage() {
           .then(async ({ data }) => {
             if (data && data.transactions) {
               await db.transactions.bulkPut(
-                data.transactions.map((t) => ({
-                  ...t,
-                  synced: true,
-                  isDeleted: t.isDeleted ? 1 : 0,
-                }))
+                data.transactions.map((t) =>
+                  stampOwnership(
+                    { ...t, synced: true, isDeleted: t.isDeleted ? 1 : 0 },
+                    t.userId || getActiveUserId()
+                  )
+                )
               );
-              const updated = await db.transactions
-                .where('isDeleted')
-                .equals(0)
-                .reverse()
-                .sortBy('date');
+              const updated = await getScopedRecords('transactions', getActiveUserId());
+              updated.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
               setTransactions(updated);
             }
           })
@@ -111,17 +109,17 @@ export default function DepositsPage() {
   const filteredDeposits = useMemo(() => {
     if (!selectedDate) return depositsList;
     return depositsList.filter(
-      (t) => new Date(t.date).toISOString().split('T')[0] === selectedDate
+      (t) => getExpenseDateKey(t.date) === selectedDate
     );
   }, [depositsList, selectedDate]);
 
   // Total Income (overall)
   const totalDepositsAmount = useMemo(() => {
-    return depositsList.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    return sumMoney(depositsList.map((t) => t.amount));
   }, [depositsList]);
 
   const filteredDepositsTotal = useMemo(() => {
-    return filteredDeposits.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    return sumMoney(filteredDeposits.map((t) => t.amount));
   }, [filteredDeposits]);
 
   const getIncomeSourceMeta = (source = '') => {
@@ -151,19 +149,20 @@ export default function DepositsPage() {
   const groupedDeposits = useMemo(() => {
     const groups = {};
     filteredDeposits.forEach((tx) => {
-      const dateKey = new Date(tx.date).toISOString().split('T')[0];
+      const dateKey = getExpenseDateKey(tx.date);
+      if (!dateKey) return;
       if (!groups[dateKey]) {
         groups[dateKey] = {
           date: dateKey,
           items: [],
-          total: 0,
         };
       }
       groups[dateKey].items.push(tx);
-      groups[dateKey].total += Number(tx.amount) || 0;
     });
 
     Object.values(groups).forEach((group) => {
+      // Phase 5B: compute the daily total once after all items are collected.
+      group.total = sumMoney(group.items.map((tx) => tx.amount));
       group.items.sort((a, b) => {
         const timeA = new Date(a.clientUpdatedAt || a.createdAt || a.date).getTime() || 0;
         const timeB = new Date(b.clientUpdatedAt || b.createdAt || b.date).getTime() || 0;
@@ -238,7 +237,7 @@ export default function DepositsPage() {
   const handleStartEdit = (tx) => {
     setEditingTx(tx);
     setIncomeForm({
-      date: tx.date ? new Date(tx.date).toISOString().split('T')[0] : todayStr,
+      date: getExpenseDateKey(tx.date) || todayStr,
       source: tx.note ? tx.note.replace(/^From\s+/i, '') : '',
       amount: String(tx.amount || ''),
       account: tx.account || 'Cash in Hand',
@@ -261,25 +260,36 @@ export default function DepositsPage() {
     setIsSubmitting(true);
     try {
       const chosenAcc = (incomeForm.account || 'Cash in Hand').trim();
+      // Phase 4C: stamp the stable account localId so later references (and the
+      // reversal) never depend on a rename-prone name.
+      const chosenAccId =
+        (availableAccounts || []).find(
+          (a) => String(a.name || '').toLowerCase() === chosenAcc.toLowerCase()
+        )?.localId ?? null;
 
       if (editingTx) {
-        // Update existing deposit
-        const updated = {
+        // Update existing deposit (C1: preserve the original owner)
+        const updated = preserveOwnership({
           ...editingTx,
           amount: numAmount,
           account: chosenAcc,
+          accountLocalId: chosenAccId,
           note: incomeForm.source.trim(),
           date: new Date(incomeForm.date),
           synced: false,
           clientUpdatedAt: new Date(),
-        };
+        }, editingTx);
 
         await db.transactions.put(updated);
         await queueSync('transactions', updated.localId, 'update', updated);
 
-        // Balance reconciliation
-        await adjustAccountBalance(editingTx.account || 'Cash in Hand', -Number(editingTx.amount));
-        await adjustAccountBalance(chosenAcc, numAmount);
+        // Balance reconciliation — revert by stable localId; never auto-create a
+        // phantom account if the original account was renamed or deleted.
+        await adjustAccountBalance(editingTx.account || 'Cash in Hand', -Number(editingTx.amount), 'bank', {
+          accountLocalId: editingTx.accountLocalId,
+          allowCreate: false,
+        });
+        await adjustAccountBalance(chosenAcc, numAmount, 'bank', { accountLocalId: chosenAccId });
 
         refreshPendingCount();
 
@@ -288,25 +298,26 @@ export default function DepositsPage() {
         );
         toast.success(`Income updated: ৳${numAmount.toLocaleString('en-US')}`);
       } else {
-        // Add new deposit
-        const newRecord = {
+        // Add new deposit (C1: stamp the active owner)
+        const newRecord = stampOwnership({
           localId: uuidv4(),
           type: 'income',
           amount: numAmount,
           category: 'Income',
           account: chosenAcc,
+          accountLocalId: chosenAccId,
           date: new Date(incomeForm.date),
           note: incomeForm.source.trim(),
           synced: false,
           isDeleted: 0,
           clientUpdatedAt: new Date(),
-        };
+        }, getActiveUserId());
 
         await db.transactions.add(newRecord);
         await queueSync('transactions', newRecord.localId, 'create', newRecord);
 
         // Credit to the chosen account balance
-        await adjustAccountBalance(chosenAcc, numAmount);
+        await adjustAccountBalance(chosenAcc, numAmount, 'bank', { accountLocalId: chosenAccId });
 
         refreshPendingCount();
 
@@ -334,12 +345,15 @@ export default function DepositsPage() {
     if (!ok) return;
 
     try {
-      const updated = { ...tx, isDeleted: 1, synced: false, clientUpdatedAt: new Date() };
+      const updated = preserveOwnership({ ...tx, isDeleted: 1, synced: false, clientUpdatedAt: new Date() }, tx);
       await db.transactions.put(updated);
       await queueSync('transactions', tx.localId, 'delete', { localId: tx.localId });
 
-      // Revert account addition
-      await adjustAccountBalance(tx.account || 'Cash in Hand', -Number(tx.amount));
+      // Revert account addition — stable localId, never a phantom account.
+      await adjustAccountBalance(tx.account || 'Cash in Hand', -Number(tx.amount), 'bank', {
+        accountLocalId: tx.accountLocalId,
+        allowCreate: false,
+      });
 
       refreshPendingCount();
 

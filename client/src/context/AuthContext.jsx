@@ -1,12 +1,18 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import api, { setAccessToken, setOnTokenRefreshed, requestTokenRefresh } from '../services/api';
-import { syncTwoWay, initNetworkSync, getPendingCount, clearLocalUserData, flushSyncQueue } from '../services/syncService';
+import { syncTwoWay, initNetworkSync, getPendingCount, clearLocalUserData, flushSyncQueue, setActiveUserId } from '../services/syncService';
 import { saveOfflineVerifier, removeOfflineVerifier, verifyOfflinePassword } from '../utils/offlineAuth';
+import { resolvePersistedUserId } from '../db/userScope';
 import { useToast } from './ToastContext';
 import { markStartup } from '../utils/startupPerf';
 
 const ACTIVE_USER_KEY = 'daily_ledger_active_user_id';
-const getUserKey = (u) => String(u?._id || u?.id || u?.email || '').toLowerCase();
+const getUserKey = (u) => String(u?._id || u?.id || '');
+
+// Bind the active identity synchronously from persisted auth state (C2) so that
+// offline / cold-start scoped reads never run before an identity is established.
+// Fails closed to null when no persisted identity can be resolved.
+setActiveUserId(resolvePersistedUserId(typeof window !== 'undefined' ? window.localStorage : null));
 
 const AuthContext = createContext(null);
 
@@ -52,6 +58,16 @@ export const AuthProvider = ({ children }) => {
 
     // If completely offline, keep storedUser (without offline admin privileges) and don't make network calls
     if (!navigator.onLine) {
+      // Re-bind the active identity from persisted state before any scoped read (C2),
+      // covering cold offline startup and browser reload while offline.
+      const offlineKey = getUserKey(storedUser) || resolvePersistedUserId(window.localStorage);
+      if (offlineKey) {
+        setActiveUserId(offlineKey);
+        localStorage.setItem(ACTIVE_USER_KEY, offlineKey);
+      } else {
+        // Fail closed: without a resolvable identity, never expose any records.
+        setActiveUserId(null);
+      }
       if (storedUser) {
         setUser((prev) => (prev ? { ...prev, role: 'member' } : { ...storedUser, role: 'member' }));
       }
@@ -76,6 +92,7 @@ export const AuthProvider = ({ children }) => {
         localStorage.setItem(ACTIVE_USER_KEY, newKey);
         needsFullPull = true;
       }
+      if (newKey) setActiveUserId(newKey);
 
       // Run two-way sync on session restore (delta unless account switched)
       syncTwoWay(needsFullPull)
@@ -112,6 +129,8 @@ export const AuthProvider = ({ children }) => {
 
     // Listen for forced logout (e.g., refresh token expired)
     const handleLogout = () => {
+      // Fail closed: drop the local identity so no user records remain readable.
+      setActiveUserId(null);
       setUser(null);
       setIsVerifyingSession(false);
       setAccessToken(null);
@@ -159,6 +178,20 @@ export const AuthProvider = ({ children }) => {
     if (!navigator.onLine) {
       const { user: verifiedUser } = await verifyOfflinePassword(email, password);
       setAccessToken(null);
+
+      // Bind identity for scoped reads and fence any previously active account (C2).
+      const verifiedKey = getUserKey(verifiedUser);
+      const prevKey = localStorage.getItem(ACTIVE_USER_KEY);
+      if (verifiedKey && prevKey !== verifiedKey) {
+        await clearLocalUserData();
+      }
+      if (verifiedKey) {
+        localStorage.setItem(ACTIVE_USER_KEY, verifiedKey);
+        setActiveUserId(verifiedKey);
+      } else {
+        setActiveUserId(null);
+      }
+
       setUser(verifiedUser);
       toast.warning('Offline Mode: Signed in locally. Cloud sync remains paused until online.');
       return verifiedUser;
@@ -176,6 +209,7 @@ export const AuthProvider = ({ children }) => {
       localStorage.setItem(ACTIVE_USER_KEY, newKey);
       needsFullPull = true;
     }
+    if (newKey) setActiveUserId(newKey);
 
     if (rememberMe) {
       localStorage.setItem('daily_ledger_remember_me', 'true');
