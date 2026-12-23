@@ -119,7 +119,7 @@ async function applyAtomicTransaction({
       const existing = await TxModel.findOne({ userId, localId: txData.localId }).session(session);
 
       if (existing) {
-        if (operation === 'create' && (expectedRevision === undefined || expectedRevision === null)) {
+        if ((operation === 'create' || operation === 'upsert') && (expectedRevision === undefined || expectedRevision === null)) {
           if (!existing.isDeleted && isSameFinancialPayload(existing, txData)) {
             result = {
               transaction: existing,

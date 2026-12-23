@@ -719,3 +719,4 @@ A **commit and push to the feature branch only** was performed for Batch 2B-1A (
 - **Pending:** `HttpOnly` refresh-cookie round-trip verification, Android/iOS manual PWA spot-check, Phase 6D combined two-device manual verification, GitHub Actions `main`-branch CI gap.
 - **UI Adjustment (Uncommitted, Awaiting Visual Approval):** Removed the "Add Expense" button from `client/src/pages/LedgerPage.jsx` (`/ledger`).
 - **Approved & Committed (`main`):** Expense tab "Add Expense" button removal visually approved and pushed to `main`.
+- **Offline Sync Idempotency Fix (Uncommitted, Verified):** `server/services/balanceLedgerService.js` now deduplicates lost-response `upsert` retries with `expectedRevision: null` by `(userId, localId)` + payload. `balanceIntegrityBatch1.test.js` (11/11) and `syncContractBatch2B2.test.js` (5/5) passed.

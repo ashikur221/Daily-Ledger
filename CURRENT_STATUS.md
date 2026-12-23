@@ -717,3 +717,4 @@ The branch is **code-ready on the six verified surfaces and CI is green on the e
   - GitHub Actions `main`-branch CI gap.
 - **UI Adjustment (Uncommitted, Awaiting Visual Approval):** Removed the "Add Expense" CTA button from `client/src/pages/LedgerPage.jsx` (`/ledger` Expenses tab).
 - **Approved & Committed (`main`):** Expense tab "Add Expense" button removal in `client/src/pages/LedgerPage.jsx` visually approved by owner and pushed to `main` for Vercel auto-deployment.
+- **Offline Sync Idempotency Fix (Uncommitted, Verified):** Updated `applyAtomicTransaction` in `server/services/balanceLedgerService.js` so `operation: 'upsert'` with `expectedRevision: null` and matching `(userId, localId)` + financial payload returns `deduplicated: true` instead of `409 REVISION_CONFLICT`, while preserving distinct `localId`s and genuine stale-revision conflicts. Verified with `balanceIntegrityBatch1.test.js` (11/11), `syncContractBatch2B2.test.js` (5/5), and client build.

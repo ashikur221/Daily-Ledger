@@ -405,3 +405,57 @@ test('14. User ownership isolation: User A ledger events cannot affect User B ac
   assert.equal(h.state.accounts[0].balance, 600);
   assert.equal(h.state.accounts[1].balance, 2000);
 });
+
+test('15. Lost-response upsert retry with null expectedRevision deduplicates by localId; distinct localIds both apply', async () => {
+  const h = createIsolatedHarness();
+  h.state.accounts.push({
+    _id: 'acc_1', userId: 'u1', localId: 'cash-1', name: 'Cash in Hand',
+    balance: 0, openingBalance: 0, balanceMode: 'ledger_derived', revision: 1, ledgerSeq: 0, isDeleted: false,
+  });
+
+  // 1. Initial create succeeds (e.g. response lost)
+  const r1 = await applyAtomicTransaction({
+    userId: 'u1',
+    txData: { localId: 'tx-lost-1', type: 'income', amount: 1200, category: 'abbu', account: 'Cash in Hand', date: new Date() },
+    operation: 'create',
+    deps: h.deps,
+  });
+  assert.equal(r1.deduplicated, false);
+  assert.equal(h.state.accounts[0].balance, 1200);
+
+  // 2. Retry via syncTransactions (operation: 'upsert', expectedRevision: null) -> deduplicated
+  const r2 = await applyAtomicTransaction({
+    userId: 'u1',
+    txData: { localId: 'tx-lost-1', type: 'income', amount: 1200, category: 'abbu', account: 'Cash in Hand', date: new Date() },
+    operation: 'upsert',
+    expectedRevision: null,
+    deps: h.deps,
+  });
+  assert.equal(r2.deduplicated, true);
+  assert.equal(r2.revision, 1);
+  assert.equal(h.state.accounts[0].balance, 1200);
+
+  // 3. Second legitimate identical transaction with a DIFFERENT localId -> both apply
+  const r3 = await applyAtomicTransaction({
+    userId: 'u1',
+    txData: { localId: 'tx-legit-2', type: 'income', amount: 1200, category: 'abbu', account: 'Cash in Hand', date: new Date() },
+    operation: 'upsert',
+    expectedRevision: null,
+    deps: h.deps,
+  });
+  assert.equal(r3.deduplicated, false);
+  assert.equal(h.state.accounts[0].balance, 2400);
+
+  // 4. Genuine stale-revision conflict -> 409 REVISION_CONFLICT
+  await assert.rejects(
+    () =>
+      applyAtomicTransaction({
+        userId: 'u1',
+        txData: { localId: 'tx-lost-1', type: 'income', amount: 1500, category: 'abbu', account: 'Cash in Hand', date: new Date() },
+        operation: 'upsert',
+        expectedRevision: 0,
+        deps: h.deps,
+      }),
+    (err) => err instanceof ConflictError && err.status === 409 && err.code === 'REVISION_CONFLICT'
+  );
+});
