@@ -511,6 +511,43 @@
   - **Remaining action:** owner/PM real-device smoke test to close the final gap — see §4p checklist below. No merge/deploy/migration performed.
   - **Manual smoke-test checklist (Phase 6D closure):** Use two browser profiles logged into the same isolated test account. Four scenarios: (1) basic sync propagation — add on A, verify appears on B within ~30s; (2) offline edit on A + competing edit on B + A reconnects — verify both entries appear on both devices, no loss; (3) revision conflict — same record edited on both sides, verify conflict banner appears on A, server-wins on dismiss, ৳ value converges; (4) pull-only consumer — add on A online, verify B sees it. Cleanup: soft-delete all test entries in-app; test accounts contain no real financial data. Full pass criteria: sync propagation ✓, offline queue durability ✓, conflict detection ✓, server-wins convergence ✓, no duplication ✓, no cross-account leak ✓.
 
+## 4q. Roadmap Phase 6E — Cross-Browser & Mobile Compatibility (2026-12-23)
+- **Roadmap Phase 6E — Cross-Browser & Mobile Compatibility:** `PARTIALLY VERIFIED` / `AWAITING OWNER MANUAL TESTING` (read-only static analysis; **no code change, no production data access**)
+  - Branch: `fix/p0-batch2b1-local-user-isolation`; HEAD `c658f67`; working tree clean.
+  - Scope: roadmap 6E ("Test supported desktop and mobile browsers, including real-device offline behavior").
+  - **Static analysis — VERIFIED by inspection:**
+    - **Viewport/responsive layout:** `index.html` has correct `<meta name="viewport" content="width=device-width, initial-scale=1.0" />`. `App.css` has responsive breakpoints at 640px, 768px, 900px, 980px; `max-width` constraints; `-webkit-overflow-scrolling: touch`; `env(safe-area-inset-bottom)` padding in the mobile nav (iOS notch safe). Desktop nav + mobile bottom nav + mobile drawer all present in `App.jsx`.
+    - **PWA/iOS meta:** `index.html` has `apple-mobile-web-app-capable`, `apple-mobile-web-app-status-bar-style: black-translucent`, `apple-mobile-web-app-title`, `apple-touch-icon`. `vite.config.js` PWA manifest: `display: standalone`, `orientation: portrait`, `scope: /`, `start_url: /`. Workbox `skipWaiting: true` + `clientsClaim: true`. Phase 5H: PWA update no longer force-reloads (user-initiated banner).
+    - **Accessibility:** loading spinners carry `role="status"` + `aria-label` (Phase 5H); nav buttons have `aria-label`; `NotificationBell` has `aria-label` + `aria-expanded`; `prefers-reduced-motion` media query in `App.css`.
+    - **`Intl.DateTimeFormat` / timezone (Safari iOS risk):** `dateFilters.js` uses `Intl.DateTimeFormat('en-CA', {timeZone}).formatToParts()` for the core `localDayKey()` helper. `en-CA` with `formatToParts` is **supported in Safari iOS 14+** (all currently supported versions). No polyfill needed. `Intl.DateTimeFormat('en-US',{timeZone})` for validation — also fully supported.
+    - **Web Crypto API (`window.crypto.subtle`):** used in `cryptoVault.js` for AES-256-GCM. `SubtleCrypto` is available on all modern browsers including Safari iOS 11+ **only over HTTPS or localhost**. The production deployment is Vercel (HTTPS) — no issue. Local non-HTTPS would block the Vault — expected and acceptable.
+    - **IndexedDB / Dexie:** used for all offline storage. Supported on all modern desktop and mobile browsers. No Firefox private-mode concern (Dexie v3 handles quota errors).
+    - **Code splitting:** Vite emits separate chunks per route (lazy imports confirmed in `App.jsx`). Initial bundle is small; `ReportsPage`, `AiPage`, etc. load on demand — acceptable for mobile connections.
+  - **Gaps requiring manual browser testing (cannot be verified statically):**
+    - Safari iOS: scroll behavior, bottom nav `env(safe-area-inset-bottom)` rendering on notched devices, PWA add-to-home-screen install and standalone mode
+    - Firefox (desktop): IndexedDB/Dexie behavior in private mode (quota restrictions differ)
+    - Android Chrome: PWA install prompt, offline caching after background update
+    - Actual touch target sizes on the mobile bottom nav and modal buttons
+  - **Manual checklist (browser smoke test):** See §4q checklist below.
+
+  **Phase 6E Manual Browser Checklist** (use production URL `https://daily-ledger-theta-lemon.vercel.app`):
+
+  | # | Browser | Action | Expected |
+  |---|---|---|---|
+  | B1 | Chrome desktop | Load app, navigate all main routes | No JS errors in console |
+  | B2 | Chrome desktop | Add expense offline (DevTools → Offline), reconnect | Entry syncs |
+  | B3 | Firefox desktop | Load app, navigate, add expense | Works identically to Chrome |
+  | B4 | Safari desktop (macOS) | Load app, open Vault, enter PIN | No SubtleCrypto errors |
+  | B5 | Chrome Android | Load app at 375px, verify bottom nav visible | 5 nav items, no overlap |
+  | B6 | Chrome Android | Add to home screen → open as PWA | Opens standalone, no browser chrome |
+  | B7 | Chrome Android | Go offline, add expense, reconnect | Syncs correctly |
+  | B8 | Safari iOS | Load app, verify safe-area padding (notch devices) | Bottom nav not hidden behind home indicator |
+  | B9 | Safari iOS | Open Vault, enter PIN | Vault unlocks (SubtleCrypto over HTTPS) |
+  | B10 | Safari iOS | Add to home screen → open as PWA | Standalone mode, `apple-mobile-web-app-capable` active |
+  | B11 | Any browser | Trigger PWA update (new deploy available) | Update banner appears; page does NOT auto-reload |
+
+  - Remaining action: owner/PM runs the manual checklist above. No code change needed unless a specific test item fails.
+
 ## 5. Batch 2B-1A — Remaining Verification Gaps (owner review items)
 - **~~No browser-level integration coverage.~~ ADDRESSED by Batch 1 (`c15e8e1`, see §3).** Previously the client test runner was plain `node --test` with no `fake-indexeddb`/`jsdom`/`vitest`; the actual Dexie runtime operations (scoped `where('userId').equals(...)` reads) and the `v2 → v3` `.upgrade()` migration were **not executed** by any automated test. Batch 1 now adds a `fake-indexeddb`-backed runtime harness (`client/tests/harness/setup.mjs`) with `client/tests/dbRuntime.test.js` executing the v2→v3 migration (incl. `baseRevision` back-fill and notification quarantine), scoped-read isolation, queue durability across close/reopen, conflict persist-before-dequeue ordering, conflict restoration, and cold-start/offline identity binding against a real in-memory IndexedDB. The pure `userScope.js` contract and `offlineAuth.js` (PBKDF2) logic remain covered as before.
 - **After Batch 1 — remaining static-only / out-of-harness coverage.** (a) **Partly addressed by Phase 2.1 Batch 2** — `NeedsAttentionBanner.jsx` and `ParkedWritesPanel.jsx` are now rendered by a real-DOM harness (`client/tests/batch2b1RecoveryUi.dom.test.js`, see §3). Still **not** runtime-rendered: `SyncConflictBanner.jsx` rendering and the page-level write routing are verified by static source-contract assertions + code review. (b) `flushSyncQueue`'s network response shapes are exercised only through the in-process api double; the real axios interceptors (`services/api.js` 401 refresh, 503 passthrough) are not executed (the module is deliberately stubbed). (c) **MongoDB-replica / Mongoose** behaviour (`Account.findOneAndUpdate`, `LegacySnapshotWrite` upsert, atomic ledger application) remains CI-only — no local replica set on this Windows workstation. (d) The remaining client suites (`batch2b1Isolation`, `batch2b2Remediation`, `batch2cPhase0QueueRetention`, `syncContractBatch2B2`, `startupOptimization`, `localUserIsolation`) stay **static source-contract** assertions by design.
