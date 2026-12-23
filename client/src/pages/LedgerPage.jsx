@@ -18,6 +18,7 @@ import {
   getExpenseDateKey,
   localTodayKey,
 } from '../utils/dateFilters';
+import { sumMoney } from '../utils/money';
 import { exportExpensesToCSV, exportExpensesToPDF } from '../utils/expenseExport';
 
 const EXPENSE_CATEGORIES = [
@@ -150,7 +151,7 @@ export default function LedgerPage({ initialType = '' }) {
 
   // Overall metrics
   const totalExpenseAmount = useMemo(() => {
-    return allExpenses.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    return sumMoney(allExpenses.map((t) => t.amount));
   }, [allExpenses]);
 
   const uniqueRecordedDays = useMemo(() => {
@@ -212,7 +213,7 @@ export default function LedgerPage({ initialType = '' }) {
   }, [allExpenses, dateRange, effectiveSearch, selectedCategory, categoryLabelMap]);
 
   const filteredTotal = useMemo(() => {
-    return filteredExpenses.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+    return sumMoney(filteredExpenses.map((tx) => tx.amount));
   }, [filteredExpenses]);
 
   const filteredUniqueDays = useMemo(() => {
@@ -276,15 +277,15 @@ export default function LedgerPage({ initialType = '' }) {
         groups[dateKey] = {
           date: dateKey,
           items: [],
-          total: 0,
         };
       }
       groups[dateKey].items.push(tx);
-      groups[dateKey].total += Number(tx.amount) || 0;
     });
 
     // Sort items within each date group chronologically, newest first
     Object.values(groups).forEach((group) => {
+      // Phase 5B: compute the daily total once after all items are collected.
+      group.total = sumMoney(group.items.map((tx) => tx.amount));
       group.items.sort((a, b) => {
         const timeA = new Date(a.clientUpdatedAt || a.createdAt || a.date).getTime() || 0;
         const timeB = new Date(b.clientUpdatedAt || b.createdAt || b.date).getTime() || 0;
@@ -602,7 +603,7 @@ export default function LedgerPage({ initialType = '' }) {
       return;
     }
 
-    const total = filtered.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const total = sumMoney(filtered.map((t) => t.amount));
 
     const lines = [
       '📒 DAILY LEDGER — EXPENSE SUMMARY',

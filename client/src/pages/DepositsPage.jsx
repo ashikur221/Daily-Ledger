@@ -25,6 +25,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
 import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
+import { sumMoney } from '../utils/money';
 
 export default function DepositsPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -114,11 +115,11 @@ export default function DepositsPage() {
 
   // Total Income (overall)
   const totalDepositsAmount = useMemo(() => {
-    return depositsList.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    return sumMoney(depositsList.map((t) => t.amount));
   }, [depositsList]);
 
   const filteredDepositsTotal = useMemo(() => {
-    return filteredDeposits.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    return sumMoney(filteredDeposits.map((t) => t.amount));
   }, [filteredDeposits]);
 
   const getIncomeSourceMeta = (source = '') => {
@@ -149,18 +150,19 @@ export default function DepositsPage() {
     const groups = {};
     filteredDeposits.forEach((tx) => {
       const dateKey = getExpenseDateKey(tx.date);
+      if (!dateKey) return;
       if (!groups[dateKey]) {
         groups[dateKey] = {
           date: dateKey,
           items: [],
-          total: 0,
         };
       }
       groups[dateKey].items.push(tx);
-      groups[dateKey].total += Number(tx.amount) || 0;
     });
 
     Object.values(groups).forEach((group) => {
+      // Phase 5B: compute the daily total once after all items are collected.
+      group.total = sumMoney(group.items.map((tx) => tx.amount));
       group.items.sort((a, b) => {
         const timeA = new Date(a.clientUpdatedAt || a.createdAt || a.date).getTime() || 0;
         const timeB = new Date(b.clientUpdatedAt || b.createdAt || b.date).getTime() || 0;

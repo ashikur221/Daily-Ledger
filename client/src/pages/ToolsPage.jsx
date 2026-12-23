@@ -10,6 +10,7 @@ import { adjustAccountBalance, getAllAccounts } from '../services/accountService
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
 import { localTodayKey } from '../utils/dateFilters';
+import { addMoney, isSafeMoney, roundMoney, subMoney, sumMoney, toMoney } from '../utils/money';
 
 export default function ToolsPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -89,15 +90,15 @@ export default function ToolsPage() {
 
     return activeDebts
       .map((t) => {
-        const origAmount = Number(t.data?.amount) || 0;
+        const origAmount = toMoney(t.data?.amount) || 0;
         const matchingRepayments = activeRepayments.filter(
           (r) => r.data?.debtId === t.localId
         );
         const computedRepaid = matchingRepayments.length > 0
-          ? matchingRepayments.reduce((sum, r) => sum + (Number(r.data?.amount) || 0), 0)
+          ? sumMoney(matchingRepayments.map((r) => r.data?.amount))
           : Number(t.data?.repaid) || 0;
 
-        const computedRemaining = Math.max(0, origAmount - computedRepaid);
+        const computedRemaining = Math.max(0, subMoney(origAmount, computedRepaid));
 
         return {
           localId: t.localId,
@@ -134,19 +135,15 @@ export default function ToolsPage() {
 
   // Aggregate metrics
   const moneyToReceive = useMemo(() => {
-    return debtsList
-      .filter((d) => d.type === 'owe')
-      .reduce((sum, d) => sum + (Number(d.remaining) || 0), 0);
+    return sumMoney(debtsList.filter((d) => d.type === 'owe').map((d) => d.remaining));
   }, [debtsList]);
 
   const moneyToPay = useMemo(() => {
-    return debtsList
-      .filter((d) => d.type === 'owed')
-      .reduce((sum, d) => sum + (Number(d.remaining) || 0), 0);
+    return sumMoney(debtsList.filter((d) => d.type === 'owed').map((d) => d.remaining));
   }, [debtsList]);
 
   const netPosition = useMemo(() => {
-    return moneyToReceive - moneyToPay;
+    return subMoney(moneyToReceive, moneyToPay);
   }, [moneyToReceive, moneyToPay]);
 
   const receiveDebts = useMemo(() => {
@@ -231,8 +228,8 @@ export default function ToolsPage() {
   // Save Debt Record (Add or Update)
   const handleSaveDebt = async (e) => {
     e.preventDefault();
-    const num = parseFloat(debtForm.amount);
-    if (isNaN(num) || num <= 0) {
+    const num = toMoney(debtForm.amount);
+    if (!isSafeMoney(num) || num <= 0) {
       toast.warning('Please enter a valid amount.');
       return;
     }
@@ -245,11 +242,13 @@ export default function ToolsPage() {
       const now = new Date();
       if (editingDebt) {
         // Calculate total repaid from actual active repayments for this debt
-        const actualRepaid = repaymentsList
-          .filter((r) => r.debtId === editingDebt.localId)
-          .reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+        const actualRepaid = sumMoney(
+          repaymentsList
+            .filter((r) => r.debtId === editingDebt.localId)
+            .map((r) => r.amount)
+        );
 
-        const newRemaining = Math.max(0, num - actualRepaid);
+        const newRemaining = Math.max(0, subMoney(num, actualRepaid));
 
         const updatedRecord = preserveOwnership({
           ...editingDebt.raw,
@@ -318,7 +317,7 @@ export default function ToolsPage() {
             type: debtForm.type,
             amount: num,
             repaid: 0,
-            remaining: num,
+            remaining: roundMoney(num),
             date: debtForm.date,
             note: debtForm.note.trim(),
           },
@@ -425,8 +424,8 @@ export default function ToolsPage() {
       toast.warning('Please select a debt or loan to repay.');
       return;
     }
-    const num = parseFloat(repayForm.amount);
-    if (isNaN(num) || num <= 0) {
+    const num = toMoney(repayForm.amount);
+    if (!isSafeMoney(num) || num <= 0) {
       toast.warning('Please enter a valid repayment amount.');
       return;
     }
@@ -477,8 +476,8 @@ export default function ToolsPage() {
         }
       }
 
-      const newRepaid = (Number(targetDebt.repaid) || 0) + num;
-      const newRemaining = Math.max(0, (Number(targetDebt.amount) || 0) - newRepaid);
+      const newRepaid = addMoney(Number(targetDebt.repaid) || 0, num);
+      const newRemaining = Math.max(0, subMoney(toMoney(targetDebt.amount) || 0, newRepaid));
       const updatedDebt = preserveOwnership({
         ...targetDebt.raw,
         data: {
@@ -539,10 +538,10 @@ export default function ToolsPage() {
       if (repAcc) {
         if (repayment.type === 'owe') {
           // Revert previous receipt (-num)
-          await adjustAccountBalance(repAcc, -Number(repayment.amount), 'bank', { accountLocalId: repAccId, allowCreate: false });
+          await adjustAccountBalance(repAcc, -toMoney(repayment.amount), 'bank', { accountLocalId: repAccId, allowCreate: false });
         } else {
           // Revert previous payment (+num)
-          await adjustAccountBalance(repAcc, Number(repayment.amount), 'bank', { accountLocalId: repAccId, allowCreate: false });
+          await adjustAccountBalance(repAcc, toMoney(repayment.amount), 'bank', { accountLocalId: repAccId, allowCreate: false });
         }
       }
 
@@ -553,12 +552,9 @@ export default function ToolsPage() {
           const remainingRepayments = repaymentsList.filter(
             (r) => r.localId !== repayment.localId && r.debtId === repayment.debtId
           );
-          const newRepaid = remainingRepayments.reduce(
-            (sum, r) => sum + (Number(r.amount) || 0),
-            0
-          );
-          const origAmount = Number(targetDebt.data?.amount) || 0;
-          const newRemaining = Math.max(0, origAmount - newRepaid);
+          const newRepaid = sumMoney(remainingRepayments.map((r) => r.amount));
+          const origAmount = toMoney(targetDebt.data?.amount) || 0;
+          const newRemaining = Math.max(0, subMoney(origAmount, newRepaid));
 
           updatedDebt = preserveOwnership({
             ...targetDebt,

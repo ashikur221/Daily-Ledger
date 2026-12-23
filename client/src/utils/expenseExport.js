@@ -1,4 +1,4 @@
-import { getExpenseDateKey, formatShortHumanDate } from './dateFilters';
+import { getExpenseDateKey, formatShortHumanDate, localTodayKey } from './dateFilters';
 import { sumMoney } from './money';
 
 function escapeCsvCell(value) {
@@ -52,7 +52,9 @@ export function exportExpensesToCSV(expenses, meta = {}) {
   const blob = new Blob([csvBody], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  const stamp = new Date().toISOString().slice(0, 10);
+  // Phase 5B: use the user's local calendar date for the filename so it
+  // matches the displayed date rather than the UTC date.
+  const stamp = localTodayKey();
   a.href = url;
   a.download = `daily-ledger-expenses-${stamp}.csv`;
   document.body.appendChild(a);

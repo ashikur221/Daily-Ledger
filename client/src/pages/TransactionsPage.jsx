@@ -14,6 +14,7 @@ import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
 import TransactionRow, { formatDateGroupHeading } from '../components/TransactionRow';
 import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
+import { sumMoney } from '../utils/money';
 
 const EXPENSE_CATEGORIES = [
   { value: 'Food & drinks', label: 'Food & Drinks' },
@@ -151,7 +152,7 @@ export default function TransactionsPage() {
   }, [allExpenses, selectedDate, selectedCategory, searchQuery, categoryLabelMap]);
 
   const filteredTotal = useMemo(() => {
-    return filteredExpenses.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+    return sumMoney(filteredExpenses.map((tx) => tx.amount));
   }, [filteredExpenses]);
 
   const hasActiveFilters = Boolean(selectedDate || selectedCategory !== 'all' || searchQuery.trim());
@@ -177,14 +178,15 @@ export default function TransactionsPage() {
         groups[dateKey] = {
           date: dateKey,
           items: [],
-          total: 0,
         };
       }
       groups[dateKey].items.push(tx);
-      groups[dateKey].total += Number(tx.amount) || 0;
     });
 
     Object.values(groups).forEach((group) => {
+      // Phase 5B: compute the daily total once after all items are collected so
+      // sumMoney can round a single time rather than accumulating per step.
+      group.total = sumMoney(group.items.map((tx) => tx.amount));
       group.items.sort((a, b) => {
         const timeA = new Date(a.clientUpdatedAt || a.createdAt || a.date).getTime() || 0;
         const timeB = new Date(b.clientUpdatedAt || b.createdAt || b.date).getTime() || 0;

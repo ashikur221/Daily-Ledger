@@ -35,7 +35,7 @@ import {
   showNativeNotification,
 } from '../services/budgetNotificationService';
 import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
-import { subMoney } from '../utils/money';
+import { subMoney, sumMoney } from '../utils/money';
 
 
 export default function AiPage() {
@@ -312,12 +312,12 @@ export default function AiPage() {
       try {
         const txs = await getScopedRecords('transactions', getActiveUserId());
         const activeTxs = txs.filter((t) => !t.isDeleted);
-        const totalExpense = activeTxs
-          .filter((t) => t.type === 'expense')
-          .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-        const totalIncome = activeTxs
-          .filter((t) => t.type === 'income' || t.type === 'deposit')
-          .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+        const totalExpense = sumMoney(
+          activeTxs.filter((t) => t.type === 'expense').map((t) => t.amount)
+        );
+        const totalIncome = sumMoney(
+          activeTxs.filter((t) => t.type === 'income' || t.type === 'deposit').map((t) => t.amount)
+        );
         // Phase 4E: use canonical money subtraction to avoid IEEE-754 drift in
         // the advisory summary shown when the AI backend is unreachable.
         const netCash = subMoney(totalIncome, totalExpense);

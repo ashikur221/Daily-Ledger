@@ -14,6 +14,7 @@ import { adjustAccountBalance, getAllAccounts } from '../services/accountService
 import api from '../services/api';
 import { markStartup } from '../utils/startupPerf';
 import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
+import { sumMoney } from '../utils/money';
 import { computeBalanceSummary } from '../utils/balanceRules';
 
 export default function DashboardPage() {
@@ -89,7 +90,7 @@ export default function DashboardPage() {
     // "all recorded expenses" / "recorded days" tiles only.
     const everydayExpenses = txs.filter((t) => t.type === 'expense' && t.category !== 'Banking');
 
-    const totalExpenseAmount = everydayExpenses.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const totalExpenseAmount = sumMoney(everydayExpenses.map((t) => t.amount));
 
     // Phase 4B: Cash in Hand and Liquid Balance are the authoritative balances
     // of the registered accounts. They are NEVER inferred from total income
@@ -107,14 +108,14 @@ export default function DashboardPage() {
       const d = getExpenseDateKey(t.date);
       return d === todayFormatted;
     });
-    const todayTotal = todayExpenses.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const todayTotal = sumMoney(todayExpenses.map((t) => t.amount));
 
     // Entries for selected date
     const selectedEntries = everydayExpenses.filter((t) => {
       const d = getExpenseDateKey(t.date);
       return d === targetDate;
     });
-    const selectedTotal = selectedEntries.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    const selectedTotal = sumMoney(selectedEntries.map((t) => t.amount));
 
     setStats({
       balance: liquidBalance,
