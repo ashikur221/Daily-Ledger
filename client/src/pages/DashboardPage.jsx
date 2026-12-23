@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { v4 as uuidv4 } from 'uuid';
 import { Plus, Wallet, Pencil, Receipt, ChevronRight } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
+import TransactionRow, { formatDateGroupHeading } from '../components/TransactionRow';
 import NotificationBell from '../components/NotificationBell';
 import db, { getScopedRecords } from '../db/localDb';
 import { useAuth } from '../context/AuthContext';
@@ -423,6 +424,62 @@ export default function DashboardPage() {
           <div id="dayCount" className="metric-value">{stats.recordedDays}</div>
           <div className="metric-sub">Days with expense records</div>
         </div>
+      </div>
+
+      {/* 3. Today's Daily Transaction List */}
+      <div className="panel p-4" style={{ marginTop: '12px' }}>
+        <div className="finance-summary-heading-row" style={{ marginBottom: '10px' }}>
+          <div className="finance-summary-heading" style={{ marginBottom: 0 }}>
+            <Receipt size={15} strokeWidth={ICON_STROKE} className="finance-summary-icon" aria-hidden="true" />
+            <h2 style={{ fontSize: '0.78rem' }}>{formatDateGroupHeading(selectedDate)}</h2>
+          </div>
+          {dayEntries.length > 0 && (
+            <span style={{ fontSize: '0.82rem', color: '#38bdf8', fontWeight: 700 }}>
+              {fmt(dayTotal)}
+            </span>
+          )}
+        </div>
+
+        {dayEntries.length === 0 ? (
+          <div
+            id="dash-no-entries"
+            style={{
+              textAlign: 'center',
+              padding: '20px 0',
+              color: '#64748b',
+              fontSize: '0.85rem',
+            }}
+          >
+            No expenses recorded for today.{' '}
+            <button
+              type="button"
+              onClick={() => handleOpenAddExpense(selectedDate)}
+              style={{
+                background: 'none',
+                border: 'none',
+                color: '#38bdf8',
+                cursor: 'pointer',
+                fontSize: '0.85rem',
+                padding: 0,
+                textDecoration: 'underline',
+              }}
+            >
+              Add one
+            </button>
+          </div>
+        ) : (
+          <div id="dash-daily-list">
+            {dayEntries.map((item) => (
+              <TransactionRow
+                key={item.localId}
+                item={item}
+                fmt={fmt}
+                onEdit={handleStartEdit}
+                onDelete={handleDeleteEntry}
+              />
+            ))}
+          </div>
+        )}
       </div>
 
       {/* 4. Add / Edit Expense Modal */}
