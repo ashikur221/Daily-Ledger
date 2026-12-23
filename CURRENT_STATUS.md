@@ -715,3 +715,5 @@ The branch is **code-ready on the six verified surfaces and CI is green on the e
   - Android/iOS manual PWA offline spot-check.
   - Phase 6D combined two-device manual verification.
   - GitHub Actions `main`-branch CI gap.
+- **UI Adjustment (Uncommitted, Awaiting Visual Approval):** Removed the "Add Expense" CTA button from `client/src/pages/LedgerPage.jsx` (`/ledger` Expenses tab).
+- **Approved & Committed (`main`):** Expense tab "Add Expense" button removal in `client/src/pages/LedgerPage.jsx` visually approved by owner and pushed to `main` for Vercel auto-deployment.

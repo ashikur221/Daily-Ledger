@@ -58,8 +58,9 @@ function assertAddCta(src, file) {
   assert.ok(refs >= 2, `${file}: handleOpenAddForDate must be defined and used (found ${refs} refs)`);
 }
 
-test('LedgerPage (Expenses): Add Expense CTA is wired to the modal', () => {
-  assertAddCta(read('LedgerPage.jsx'), 'LedgerPage.jsx');
+test('LedgerPage (Expenses): Add Expense CTA is removed', () => {
+  const src = read('LedgerPage.jsx');
+  assert.doesNotMatch(src, /className="balance-action"[^>]*>\s*<Plus[^>]*\/>\s*Add Expense/s);
 });
 
 test('TransactionsPage (Transaction List): Add Expense CTA is wired to the modal', () => {

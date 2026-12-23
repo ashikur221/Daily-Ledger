@@ -705,19 +705,6 @@ export default function LedgerPage({ initialType = '' }) {
               </div>
             </div>
           </div>
-
-          {/* Roadmap 5B: surface the add-expense action on the Expenses page itself. */}
-          <div className="balance-actions">
-            <button
-              type="button"
-              onClick={() => handleOpenAddForDate()}
-              className="balance-action"
-              style={{ gap: '8px' }}
-            >
-              <Plus size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
-              Add Expense
-            </button>
-          </div>
         </div>
       </div>
 

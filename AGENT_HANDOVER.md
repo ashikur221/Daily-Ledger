@@ -717,3 +717,5 @@ A **commit and push to the feature branch only** was performed for Batch 2B-1A (
 ## Post-Deployment Smoke Verification (`d5901fe`, 2026-12-24 01:50 +06:00)
 - **Smoke Checks:** **4/4 PASS** (Frontend `200`, Vercel `/api/health` proxy `200`, `/api/auth/refresh` `401`, `/manifest.webmanifest` & `/sw.js` `200`).
 - **Pending:** `HttpOnly` refresh-cookie round-trip verification, Android/iOS manual PWA spot-check, Phase 6D combined two-device manual verification, GitHub Actions `main`-branch CI gap.
+- **UI Adjustment (Uncommitted, Awaiting Visual Approval):** Removed the "Add Expense" button from `client/src/pages/LedgerPage.jsx` (`/ledger`).
+- **Approved & Committed (`main`):** Expense tab "Add Expense" button removal visually approved and pushed to `main`.
