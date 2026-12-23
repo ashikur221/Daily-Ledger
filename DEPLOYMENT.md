@@ -47,7 +47,7 @@ Modern, offline-first personal finance tracker upgraded from the original single
    - Set **Root Directory**: `client`
    - Framework Preset: **Vite**
 2. In **Environment Variables**:
-   - `VITE_API_URL`: Your Render backend URL + `/api` (e.g., `https://daily-ledger-api.onrender.com/api`).
+   - `VITE_API_URL`: Leave **unset** (or set to `/api`) in Vercel Production. Production API requests route through the same-origin Vercel `/api/*` rewrite (`client/vercel.json` → Render) so `httpOnly` refresh cookies remain first-party.
 3. Deploy! Every time you `git push` to your GitHub repo, both Vercel and Render will build and deploy your updates automatically.
 
 ---

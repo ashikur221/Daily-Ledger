@@ -704,3 +704,4 @@ The branch is **code-ready on the six verified surfaces and CI is green on the e
 - **LOW-2:** Removed `console.log('[AUTH] Password match result ...')` from `login` in `server/controllers/authController.js`.
 - **Tests:** Updated `server/tests/authBatch2.test.js` (4/4 passed) to verify `res.body.refreshToken === undefined`, `httpOnly` cookie hash, and absence of password-match console logging.
 - **Same-Origin `/api` Proxy (Option A):** Configured `client/vercel.json` to rewrite `/api/(.*)` to `https://daily-ledger-ovy7.onrender.com/api/$1` before the SPA fallback, and updated `client/src/services/api.js` to default `BASE_URL` to `'/api'` in production so `httpOnly` refresh cookies are first-party. Verified with `client/tests/vercelProxyConfig.test.js` (2/2 passed) and `npm run build`.
+- **Deployment Docs (`DEPLOYMENT.md`):** Updated Vercel instructions to leave `VITE_API_URL` unset (or `/api`) in Production so `/api/*` uses the same-origin Vercel proxy.

@@ -710,3 +710,4 @@ A **commit and push to the feature branch only** was performed for Batch 2B-1A (
 - **Tests:** `node --test server/tests/authBatch2.test.js` → 4/4 passed; all 6 server auth/security suites (`authBatch2`, `authBatch3`, `authBatch4`, `tokenHash`, `userSerialization`, `proxyCors`) pass.
 - **Next Action:** Owner/PM review of Phase 6F commit on `fix/p0-batch2b1-local-user-isolation`.
 - **Same-Origin `/api` Proxy (Option A):** Added `/api/(.*)` → `https://daily-ledger-ovy7.onrender.com/api/$1` rewrite in `client/vercel.json` and production `'/api'` default in `client/src/services/api.js`. `client/tests/vercelProxyConfig.test.js` (2/2) and `npm run build` passed.
+- **Deployment Docs (`DEPLOYMENT.md`):** Updated Vercel Production `VITE_API_URL` guidance to unset/`/api` for same-origin proxy routing.
