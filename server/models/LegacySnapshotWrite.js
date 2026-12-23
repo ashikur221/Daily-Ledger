@@ -93,5 +93,11 @@ const legacySnapshotWriteSchema = new mongoose.Schema(
 );
 
 legacySnapshotWriteSchema.index({ userId: 1, localId: 1 }, { unique: true });
+// Phase 6C: covers the recovery controller's list query
+//   LegacySnapshotWrite.find({ userId, state:'pending_review' }).sort({ receivedAt:-1 })
+// Without this index MongoDB scans all rows for the user and applies a filter on
+// state. With it, only pending_review rows are scanned, ordered without a sort
+// stage.
+legacySnapshotWriteSchema.index({ userId: 1, state: 1, receivedAt: -1 });
 
 module.exports = mongoose.model('LegacySnapshotWrite', legacySnapshotWriteSchema);

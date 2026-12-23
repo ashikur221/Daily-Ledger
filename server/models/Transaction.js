@@ -105,6 +105,14 @@ transactionSchema.index({ userId: 1, isDeleted: 1, type: 1, date: -1 });
 transactionSchema.index({ userId: 1, isDeleted: 1, account: 1, date: -1 });
 transactionSchema.index({ userId: 1, isDeleted: 1, category: 1 });
 transactionSchema.index({ userId: 1, isDeleted: 1, updatedAt: -1 });
+// Phase 6C: covers the recovery controller's parked-transaction query
+//   Transaction.find({ userId, ledgerStatus:'pre_cutover_pending_review', isDeleted:false })
+//             .sort({ updatedAt:-1 })
+// The filter uses all three equality fields; the sort uses updatedAt. Without
+// this index MongoDB scans the full (userId,isDeleted) subset, filters on
+// ledgerStatus, then performs an in-memory sort. With it the scan is limited to
+// the matching ledgerStatus value and the result is already ordered.
+transactionSchema.index({ userId: 1, ledgerStatus: 1, isDeleted: 1, updatedAt: -1 });
 
 // Text index for fast multi-field note/category searches
 transactionSchema.index({ note: 'text', category: 'text' });
