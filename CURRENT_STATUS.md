@@ -409,6 +409,92 @@
 - **Batch 3 (L1/L3) — remaining verification gaps.** Both fixes are **server-only** and covered by **runtime** model-stubbed tests (`batch2cPhase0Sync.test.js`: the F4 v2-refusal durability assertions + the two L3 direct-PUT tests; `balanceIntegrityBatch1.test.js` case 3 & 5 updated to the new contract). Boundaries: (a) the Mongoose-level writes (`LegacySnapshotWrite.findOneAndUpdate` upsert, `Account.findOneAndUpdate`) are still exercised in-memory only — real replica-set behaviour remains **CI-only** (`balanceIntegrityMongoReplica.test.js`); (b) the client is unchanged (L3 is unreachable from it and the v2 refusal surfacing already exists), so no client-side coverage is added; (c) the v2 refusals now add to the **server-only** `LegacySnapshotWrite` surface (F5), which still has no operator UI.
 - **Batch 4 (F5) — remaining verification gaps / owner decisions.** The operator recovery surface is implemented and covered by **runtime** model-stubbed server tests (`batch4RecoveryF5.test.js`, 11) and client runtime/contract tests (`client/tests/batch4RecoveryF5.test.js`, 7). Boundaries: (a) the **`LegacySnapshotWrite` acknowledge** and the parked-transaction path are exercised against in-memory model stubs — real Mongoose/replica-set behaviour remains **CI-only**; (b) the `ParkedWritesPanel` **UI is now rendered by the Phase 2.1 Batch 2 DOM harness** (`client/tests/batch2b1RecoveryUi.dom.test.js`), which executes the real component's idle/loading/error states plus the safe-acknowledge and blocked/unsafe action paths; (c) **owner decision required:** parked transactions (`pre_cutover_pending_review`) are intentionally surfaced as **BLOCKED** (`OFFLINE_DEVICE_POLICY_DECISION_REQUIRED`) and preserved untouched — safe resolution needs an explicit offline-device reconciliation policy, which this batch deliberately did **not** invent. Until that policy is decided, those records remain review-only. No automatic reconciliation, ledger promotion, or financial-data change was performed.
 
+## 6. Phase 6 — Production Verification (read-only, 2026-12-23)
+
+**Scope of this verification:** read-only. No production data was modified, no migration was run, no branch was merged, nothing was deployed, and no production configuration was changed. Every claim below is either **VERIFIED** (direct inspection of the current branch this session) or marked as a **LIMITATION / UNVERIFIED**.
+
+**Verified state:** branch `fix/p0-batch2b1-local-user-isolation`; local HEAD = remote HEAD = `58fa1a9e513d206d6c075e6d0e1090424eded528` (`58fa1a9`); working tree clean except untracked artifacts (`Daily_Ledger_Development_Roadmap.md`, `PROJECT_CONTEXT.md`, `build.txt`, `full.txt`, `lint.txt`, `p5c-test.txt`, `client/dev-dist/`, `icon-512.ico`). This is a **feature branch — not merged to `main`.** CI (GitHub Actions, `batch2b1-mongo-replica-ci.yml`) **[run #26 on `58fa1a9`](https://github.com/ashikur221/Daily-Ledger/actions/runs/51265749346) = `completed` / `conclusion: success`** (both jobs) — VERIFIED via the GitHub REST API.
+
+### 6a. Roadmap Phase 5 completeness
+
+The roadmap in `Daily_Ledger_Development_Roadmap.md` (§Phase 5, items **5A–5H**) is still **all unchecked `[ ]`**. A whole-repository search finds the item names ("Duplicate Transaction Prevention", "Reports Page", "Global Notification Access", "PWA Update Safety", …) **only** in that roadmap file — no commit, test, or status entry claims them done.
+
+**Discrepancy (recorded, not resolved):** the *tracked* work labelled "Phase 5A–5D" in this document is a **different scope** (client date/money fixes P5-01…P5-12 plus the Phase 5D DOM test suite). No mapping document links the roadmap's **5A–5H (UX reliability)** items to the implementation batches — the evidence-only mapping is given in §6e. The roadmap Phase 5 items therefore **cannot be confirmed complete** — they are **UNVERIFIED**, and the following remain open per the roadmap:
+
+- **Roadmap 5A** Duplicate Transaction Prevention — no dedicated evidence of submission/duplicate-click protection.
+- **Roadmap 5B → 5H** (Expense/Ledger navigation & CTA, Reports page & routing, Dashboard daily list, Global notification access, Offline Goal Planner, Settings/Vault, PWA update safety / loading / accessibility) — corresponding pages exist (`ReportsPage.jsx`, `NotificationsPage.jsx`, `SettingsPage.jsx`, `ToolsPage.jsx`), but the roadmap's acceptance intent is **not** evidenced as verified.
+
+> No scope was expanded to close these; they are reported as remaining/unverified items only.
+
+### 6b. Verified production-readiness evidence (six surfaces)
+
+1. **Authentication / session security — VERIFIED (strong).**
+   - Access token = JWT (`JWT_ACCESS_SECRET`, default 15m); refresh token = JWT (90d/1d) rotated on every refresh, stored **only** as a SHA-256 **hash** (`sessions[].tokenHash`) — never plaintext. (`server/controllers/authController.js`, `server/models/User.js`, `server/utils/tokenHash.js`)
+   - Refresh cookie is `httpOnly`, `secure` + `sameSite: 'none'` in production / `lax` in dev; max 10 concurrent sessions with atomic insert; refresh-token **replay detection** revokes only the affected `fid`; a 60s grace window makes concurrent-rotation idempotent; a migration cutoff rejects legacy plaintext tokens.
+   - Passwords bcrypt-hashed (cost 12); `User.toJSON` strips `passwordHash`/`refreshToken(s)`/`sessions`/`inviteToken`; the `protect` middleware re-selects the user **excluding** all sensitive fields. (`server/middleware/auth.js`)
+   - Login/register rate-limited (10 / 15 min); global API limiter 300 / min; `helmet()` enabled.
+2. **User data isolation — VERIFIED (strong).**
+   - Server: **every** controller read/write is scoped by `userId: req.user._id` (transactions, accounts, tools, sync, recovery, backup export/import); admin routes additionally gated by `protect` + `isAdmin`; `updateTransaction` explicitly deletes any client-supplied `userId`.
+   - Client: `client/src/db/userScope.js` is fail-closed (`stampOwnership` throws without identity; `preserveOwnership` cannot reassign an owner; ownerless records quarantine to `__quarantined__`); Dexie **v3** migration back-fills ownership/revision; all queue/conflict/notification reads are `.where('userId').equals(...)`; `clearLocalUserData` + sync-epoch fencing prevent cross-account bleed on logout/switch.
+3. **Financial integrity — VERIFIED (strong).**
+   - `server/services/balanceLedgerService.js` applies transaction + `BalanceLedger` + `Account.balance` inside one MongoDB **replica-set transaction**, using per-revision **idempotency keys** and a **reversal** path for edit/delete; an un-appliable effect is **parked** (`pre_cutover_pending_review`), never silently dropped.
+   - Canonical money rules (`server/services/money.js`, client mirror): 2-decimal BDT, round-**once**-at-boundary, round-half-**away-from-zero**, finite/unsafe guards; non-finite/negative/unsafe amounts are rejected `400` **before any write** (`transactionController.isRejectedAmount`).
+   - Optimistic concurrency: `revision`/`baseRevision`, `409 REVISION_CONFLICT`, tombstone finality, ambiguous account-name rejection.
+4. **Synchronization — VERIFIED.**
+   - `GET /api/sync/pull` scoped by user, returns authoritative `revision` + parked-write `ledgerStatus`/`synced:false`; client stores it as `baseRevision`. Conflicts are **persisted before de-queue**, converge **server-wins** while retaining the rejected local edit for restore, and a write the server neither applied nor rejected gets **bounded retry → durable `needsAttention`** (never discarded). (`client/src/services/syncService.js`)
+5. **Backup / restore — VERIFIED.**
+   - Single authoritative envelope (`server/services/backupFormat.js`) with format/schema version, per-collection counts, and a canonical-JSON **SHA-256 checksum**; credentials, sessions and vault keys are explicitly **excluded**; export is a snapshot-consistent read; import validates fail-closed and applies **merge (default) or replace** atomically, with `replace` gated by `confirm:true` **and** a durable `PreRestoreSnapshot`. Client offline restore/export mirror the same contract.
+6. **Deployment configuration — VERIFIED (with operational caveats).**
+   - `server/server.js`: `helmet()`, exact-origin credentialed CORS allowlist (`parseAllowedOrigins` rejects wildcards/malformed; production with no `CLIENT_ORIGIN` ⇒ empty allowlist), `app.set('trust proxy', 1)` in production only, body limits (5 MB API / 35 MB import), layered rate limits, `/health`. Cookie flags are env-driven (`NODE_ENV`).
+   - Required production env vars (`MONGODB_URI`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `CLIENT_ORIGIN`, `NODE_ENV`, `VITE_API_URL`) are documented in `DEPLOYMENT.md`; their **actual production values were not (and cannot be) verified** from this read-only session.
+
+### 6c. Actionable Critical / High risks (verified) vs limitations
+
+**Verified issues / genuine release blockers (must be cleared before any release):**
+- **No owner/PM acceptance** for the stacked batches — RELEASE_POLICY gate #3 not met (all items remain `AWAITING OWNER REVIEW`).
+- **Production Cash in Hand anomaly remains open** (see §4). The Phase 4B fix is **client-side correctness only**; the originally reported production figures were never reconciled, and the root cause (independently-synced transactions + mutable snapshots) is described but **not** closed in production. Cannot be validated read-only.
+- **Offline-device reconciliation policy undecided** (`OFFLINE_DEVICE_POLICY_DECISION_REQUIRED`) — parked transactions cannot be resolved and restore-time deletion propagation to other devices is blocked. This is a **functional gap**, not cosmetic.
+- **Shared Session Coordinator (Stage 1B-3)** is `BLOCKED` / `NOT VERIFIED` (§3).
+
+**Limitations (recorded, not blockers):**
+- Roadmap Phase 5 (5A–5H) and Phase 6 (6C–6F) items are **unverified/unaddressed**: no production environment & index audit, no real multi-device sync test, no cross-browser/real-device offline test, no final security audit.
+- MongoDB replica-set integration is **CI-only**; no local Windows replica set (many suites model-stubbed).
+- F5 server-only `LegacySnapshotWrite` surface still has **no operator UI** (manual DB inspection required).
+- **Defense-in-depth note (verify before release):** `login`/`refresh` return the **refresh token in the JSON body** in addition to the HttpOnly cookie (`authController.js`), so the token is readable by page JS. The HttpOnly cookie is the intended transport; exposing it in the body weakens XSS containment. Not classified as a confirmed blocker (the client relies on the cookie flow), but should be reviewed.
+- No production smoke test was performed (read-only mandate).
+
+### 6d. Recommendation — **BLOCKED** (release not yet authorized); code-level readiness **PASS, pending owner acceptance**
+
+The branch is **code-ready on the six verified surfaces and CI is green on the exact HEAD**, but the release **gates are not met**: (1) owner acceptance is missing, (2) the production Cash-in-Hand anomaly is unreconciled, (3) the offline-device reconciliation policy is undecided, and (4) the roadmap Phase 5/6 verification items are incomplete. **Do not merge, deploy, or run migrations.**
+
+**Next required action (in order):** (1) owner/PM review + explicit **acceptance** of the stacked batches; (2) owner decision on the **offline-device reconciliation policy**; (3) `6C/6D/6E/6F` production audits (env & index audit, real multi-device sync, cross-browser/mobile, final security review); (4) only then, separate explicit approval for **merge** and **deploy** per §10. No release action will be taken without that approval.
+
+### 6e. Roadmap Phase 5A–5H ↔ implementation mapping (evidence-only)
+
+**Naming note:** the roadmap's *Phase 5* ("Existing Bugs & UX Reliability", items 5A–5H) and this branch's tracked *Phase 5A–5D* batches **share letters but not scope**. The tracked batches advance roadmap **Phase 4** (financial/date correctness) and **Phase 6B** (frontend regression coverage):
+
+| Tracked batch | Actual scope (from §4c–§4f) | Nearest roadmap item |
+| --- | --- | --- |
+| Phase 5A | UTC & month-bucketing date fixes (P5-01…P5-05) | Roadmap **4D** (Bangladesh UTC+6 date accuracy) — *not* roadmap 5 |
+| Phase 5B | Money precision / arithmetic consistency (P5-07…P5-11) | Roadmap **4C** (floating-point money) — *not* roadmap 5 |
+| Phase 5C | AccountsPage statement date display (P5-12) | Roadmap **4D** — *not* roadmap 5 |
+| Phase 5D | SyncConflictBanner DOM regression tests | Roadmap **6B** (frontend regression coverage) — *not* roadmap 5 |
+
+**Roadmap Phase 5A–5H status vs. the tracked implementation (evidence-only):**
+
+| Roadmap item | Intent | Coverage by tracked work | Status |
+| --- | --- | --- | --- |
+| **5A** Duplicate Transaction Prevention | Block duplicate entries from repeated clicks/submits | None dedicated (server ledger idempotency keys exist at the data layer; no UI submit-guard evidenced) | **Not implemented** |
+| **5B** Expense/Ledger Navigation & Missing CTA | Fix navigation + missing add-entry actions | None (LedgerPage/TransactionsPage touched only for money/date display) | **Not implemented** |
+| **5C** Reports Page & Routing | Restore a functional reports experience | None dedicated (ReportsPage has Phase 4A timezone grouping only; the name collides with tracked "Phase 5C" = AccountsPage dates) | **Not implemented** |
+| **5D** Dashboard Daily Transaction List | Correct the daily transaction list | None dedicated (DashboardPage touched for tz/balance/total only) | **Not implemented** |
+| **5E** Global Notification Access | App-wide notification access | None dedicated (NotificationsPage got only the Phase 5A P5-05 linked-tx date display) | **Not implemented** |
+| **5F** Offline Goal Planner Fix | Graceful behavior for the goal planner offline | None dedicated (AiPage offline-fallback money fix P5-10; no goal planner evidenced) | **Not implemented** |
+| **5G** Settings Consolidation & Vault Improvements | Settings organization + Vault controls | Partial (client AES-256-GCM Vault exists; settings consolidation not evidenced) | **Partially covered** |
+| **5H** PWA Update Safety, Loading States & Accessibility | Non-disruptive updates, loading feedback, a11y | None dedicated (Workbox PWA exists; no update-safety/loading/a11y work evidenced) | **Not implemented** |
+
+**Conclusion:** of the 8 roadmap Phase 5 items — **0 completed, 1 partially covered (5G), 7 not implemented** on the current branch. The tracked "Phase 5A–5D" closes **no** roadmap Phase 5 item; it advances roadmap Phase 4 (4C/4D) and Phase 6B. This mapping is derived only from existing evidence (§4c–§4f and the roadmap file); no new code or audit was performed.
+
 ---
 
 *See [Development Roadmap](./docs/project/DEVELOPMENT_ROADMAP.md) for dependency order and [Release Policy](./docs/engineering/RELEASE_POLICY.md) for promotion gates.*
