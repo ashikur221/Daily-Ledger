@@ -548,6 +548,44 @@
 
   - Remaining action: owner/PM runs the manual checklist above. No code change needed unless a specific test item fails.
 
+## 4r. Roadmap Phase 6F — Final Security & Production Readiness Audit (2026-12-23)
+- **Roadmap Phase 6F — Final Security & Production Readiness Audit:** `COMPLETED WITH FINDINGS` / `AWAITING OWNER REVIEW` (read-only except one pre-existing documented item; **no code changed**)
+  - Branch: `fix/p0-batch2b1-local-user-isolation`; HEAD `8bc7420`; working tree clean.
+  - Scope: roadmap 6F ("Complete a final review of security, data integrity, reliability, and release readiness").
+  - **Methodology:** direct inspection of `auth.js`, `server.js`, `corsAndProxy.js`, `authController.js`, all controller userId-scoping patterns; cross-referenced with the Phase 6 production verification already recorded in §6.
+
+  ---
+
+  ### FINDINGS
+
+  **LOW (1) — Refresh token returned in login/refresh response body**
+  - `authController.js` lines 199, 266, 288, 308: `login` and `refresh` responses include `refreshToken` in the JSON body alongside setting it as an `httpOnly` cookie.
+  - **Risk:** any XSS payload that can read `localStorage` or intercept a network response body can capture the refresh token. The `httpOnly` cookie is the intended transport and provides XSS protection — returning the same value in the body weakens that protection.
+  - **Impact:** LOW in practice because (a) the access token (15m) is the primary attack surface; (b) the token is also in the cookie, so the client does not need the body value; (c) the CORS allowlist + `credentials: true` prevents cross-origin JS from reading the response. This is the **same pre-existing limitation recorded in §6** ("Recorded limitation: `login`/`refresh` also return the refresh token in the JSON body").
+  - **Recommendation:** remove `refreshToken` from the JSON response body in `login` and `refresh`. The client should read exclusively from the cookie. This is a defence-in-depth improvement, not an emergency fix. **No code change made** — requires owner approval and a coordinated client-side update (the client currently reads `data.refreshToken`; removing it from the body would break the client's offline-auth credential storage path until the client is updated to read from a separate `/api/auth/me` or rely on the cookie-only flow).
+
+  **LOW (2) — Password match result logged at INFO level in production**
+  - `authController.js` line 166: `console.log('[AUTH] Password match result for "...": ', isMatch)` logs the boolean result of `bcrypt.compare`.
+  - **Risk:** the value itself (`true`/`false`) is not a secret, but high-volume login attempts would produce a large log stream. More importantly, logging per-attempt results at this verbosity helps an attacker confirm timing by correlating log timestamps with their brute-force attempts (supplementary channel — the rate limiter is the primary control).
+  - **Impact:** LOW — rate limiter (10 req/15 min on `/api/auth/login`) is the primary brute-force defence; the log line does not expose credentials. Operational concern only.
+  - **Recommendation:** downgrade these `console.log` lines to `console.debug` or remove them before production. **No code change made** — cosmetic/operational, not a security vulnerability.
+
+  **VERIFIED CORRECT — no finding:**
+  - **Authentication:** JWT access (15m), rotating SHA-256-hashed refresh, bcrypt(12) passwords, 10-session cap, session expiry pruning, token replay detection via `prevTokenHash` grace window.
+  - **Authorization:** `protect` middleware on all data routes; `isAdmin` guard on admin endpoints; every data controller scopes all queries by `userId: req.user._id` (the `authController.js` flag in the userId-scoping check is a false positive — `authController` operates only on the authenticated user's own record, there is no cross-user query).
+  - **User isolation:** all Mongoose queries include `userId`; client Dexie v3 scoped reads; sync-epoch fencing; `userScope.js` fail-closed.
+  - **CORS:** exact-origin allowlist; wildcards rejected; `credentials: true`; no origin produces `Access-Control-Allow-Origin: *` with credentials.
+  - **Helmet:** applied globally; sets `X-Content-Type-Options`, `X-Frame-Options`, `X-XSS-Protection`, `Strict-Transport-Security`, `Content-Security-Policy` defaults.
+  - **Rate limiting:** 10 req/15 min on login + register; 300 req/min on all API routes.
+  - **Trust proxy:** `app.set('trust proxy', 1)` only in production, preventing IP spoofing in development.
+  - **Body size limits:** 5 MB general, 35 MB for `/api/backup/import` only.
+  - **Sensitive field stripping:** `User.toJSON()` removes `passwordHash`, `refreshToken`, `refreshTokens`, `previousRefreshToken`, `sessions`, `inviteToken`. `protect` middleware selects out all sensitive fields.
+  - **Financial integrity:** atomic replica-set transactions, idempotency keys, park-not-drop, money precision module, revision-based optimistic concurrency.
+  - **Secrets:** `.env` not in repo (`.gitignore` confirmed in prior audit); no hardcoded secrets found.
+  - **Input validation at financial boundary:** `isRejectedAmount` in `transactionController` rejects non-finite/negative amounts before any write.
+
+  **Overall verdict:** no Critical or High findings. Two Low findings, both pre-existing and documented. The codebase is production-ready at the security level for a personal-finance offline-first app. The refresh-token body-exposure limitation (LOW-1) should be addressed before a wider public release.
+
 ## 5. Batch 2B-1A — Remaining Verification Gaps (owner review items)
 - **~~No browser-level integration coverage.~~ ADDRESSED by Batch 1 (`c15e8e1`, see §3).** Previously the client test runner was plain `node --test` with no `fake-indexeddb`/`jsdom`/`vitest`; the actual Dexie runtime operations (scoped `where('userId').equals(...)` reads) and the `v2 → v3` `.upgrade()` migration were **not executed** by any automated test. Batch 1 now adds a `fake-indexeddb`-backed runtime harness (`client/tests/harness/setup.mjs`) with `client/tests/dbRuntime.test.js` executing the v2→v3 migration (incl. `baseRevision` back-fill and notification quarantine), scoped-read isolation, queue durability across close/reopen, conflict persist-before-dequeue ordering, conflict restoration, and cold-start/offline identity binding against a real in-memory IndexedDB. The pure `userScope.js` contract and `offlineAuth.js` (PBKDF2) logic remain covered as before.
 - **After Batch 1 — remaining static-only / out-of-harness coverage.** (a) **Partly addressed by Phase 2.1 Batch 2** — `NeedsAttentionBanner.jsx` and `ParkedWritesPanel.jsx` are now rendered by a real-DOM harness (`client/tests/batch2b1RecoveryUi.dom.test.js`, see §3). Still **not** runtime-rendered: `SyncConflictBanner.jsx` rendering and the page-level write routing are verified by static source-contract assertions + code review. (b) `flushSyncQueue`'s network response shapes are exercised only through the in-process api double; the real axios interceptors (`services/api.js` 401 refresh, 503 passthrough) are not executed (the module is deliberately stubbed). (c) **MongoDB-replica / Mongoose** behaviour (`Account.findOneAndUpdate`, `LegacySnapshotWrite` upsert, atomic ledger application) remains CI-only — no local replica set on this Windows workstation. (d) The remaining client suites (`batch2b1Isolation`, `batch2b2Remediation`, `batch2cPhase0QueueRetention`, `syncContractBatch2B2`, `startupOptimization`, `localUserIsolation`) stay **static source-contract** assertions by design.
