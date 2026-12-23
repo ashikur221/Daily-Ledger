@@ -69,10 +69,14 @@ define('IS_REACT_ACT_ENVIRONMENT', true);
 globalThis.__DL_DOM__ = {
   useAuth: () => ({ user: null }),
   useToast: () => ({ success() {}, error() {}, info() {}, warning() {} }),
+  useConfirm: () => ({ confirm: async () => true }),
   syncService: {
     getNeedsAttentionCount: async () => 0,
     retryNeedsAttention: async () => ({ reset: 0 }),
     flushSyncQueue: async () => ({ synced: 0 }),
+    getUnresolvedConflicts: async () => [],
+    restoreConflict: async () => ({ restored: false }),
+    dismissConflict: async () => ({ dismissed: false }),
   },
   recoveryService: {
     listParkedWrites: async () => ({ items: [] }),
@@ -97,10 +101,19 @@ export const ToastProvider = ({ children }) => children;
 export default null;`,
   ],
   [
+    '/context/ConfirmContext.jsx',
+    `export const useConfirm = (...args) => globalThis.__DL_DOM__.useConfirm(...args);
+export const ConfirmProvider = ({ children }) => children;
+export default null;`,
+  ],
+  [
     '/services/syncService.js',
     `export const getNeedsAttentionCount = (...a) => globalThis.__DL_DOM__.syncService.getNeedsAttentionCount(...a);
 export const retryNeedsAttention = (...a) => globalThis.__DL_DOM__.syncService.retryNeedsAttention(...a);
 export const flushSyncQueue = (...a) => globalThis.__DL_DOM__.syncService.flushSyncQueue(...a);
+export const getUnresolvedConflicts = (...a) => globalThis.__DL_DOM__.syncService.getUnresolvedConflicts(...a);
+export const restoreConflict = (...a) => globalThis.__DL_DOM__.syncService.restoreConflict(...a);
+export const dismissConflict = (...a) => globalThis.__DL_DOM__.syncService.dismissConflict(...a);
 export default {};`,
   ],
   [
