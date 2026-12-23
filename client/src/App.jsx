@@ -17,6 +17,7 @@ import {
   Code2,
   ChevronRight,
   Bell,
+  BarChart3,
 } from 'lucide-react';
 import { ICON_STROKE } from './components/AppIcons';
 import ScrollToTop from './components/ScrollToTop';
@@ -44,6 +45,7 @@ const AdminPage = React.lazy(() => import('./pages/AdminPage'));
 const DeveloperPage = React.lazy(() => import('./pages/DeveloperPage'));
 const ProductivityPage = React.lazy(() => import('./pages/ProductivityPage'));
 const AiPage = React.lazy(() => import('./pages/AiPage'));
+const ReportsPage = React.lazy(() => import('./pages/ReportsPage'));
 const NotificationsPage = React.lazy(() => import('./pages/NotificationsPage'));
 const RegisterPage = React.lazy(() => import('./pages/RegisterPage'));
 
@@ -91,7 +93,7 @@ function AppContent() {
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
   const location = useLocation();
   const navigate = useNavigate();
-  const isAiPage = location.pathname.startsWith('/ai') || location.pathname.startsWith('/reports');
+  const isAiPage = location.pathname.startsWith('/ai');
 
   const desktopNavRef = React.useRef(null);
   const navMeasuredRef = React.useRef(false);
@@ -369,6 +371,10 @@ function AppContent() {
           <Lock size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
           <span>Vault</span>
         </NavLink>
+        <NavLink to="/reports" className={({ isActive }) => `nav-btn ${isActive ? 'active' : ''}`}>
+          <BarChart3 size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          <span>Reports</span>
+        </NavLink>
         <NavLink
           to="/ai"
           className={({ isActive }) => `nav-btn nav-btn-ai ${isActive ? 'active' : ''}`}
@@ -406,7 +412,7 @@ function AppContent() {
                 <Route path="/tasks" element={<TasksOrLegacyVaultRoute />} />
                 <Route path="/vault" element={<ProductivityPage section="vault" />} />
                 <Route path="/productivity" element={<LegacyProductivityRedirect />} />
-                <Route path="/reports" element={<Navigate to="/ai" replace />} />
+                <Route path="/reports" element={<ReportsPage />} />
                 <Route path="/ai" element={<AiPage />} />
                 <Route path="/notifications" element={<NotificationsPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
@@ -593,6 +599,21 @@ function AppContent() {
               )}
 
               <div className="mobile-drawer-section-title" style={{ marginTop: '16px' }}>More Navigation</div>
+
+              <NavLink
+                to="/reports"
+                className={({ isActive }) => `mobile-drawer-link ${isActive ? 'active' : ''}`}
+                onClick={() => setMobileMenuOpen(false)}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                  <BarChart3 size={20} strokeWidth={ICON_STROKE} color="#38bdf8" aria-hidden="true" />
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>Reports & Insights</div>
+                    <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>Spending insights & saving opportunities</div>
+                  </div>
+                </div>
+                <ChevronRight size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              </NavLink>
 
               <NavLink
                 to="/notifications"
