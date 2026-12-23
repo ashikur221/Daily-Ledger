@@ -20,6 +20,7 @@ import {
   BarChart3,
 } from 'lucide-react';
 import { ICON_STROKE } from './components/AppIcons';
+import NotificationBell from './components/NotificationBell';
 import ScrollToTop from './components/ScrollToTop';
 import PageTransition from './components/PageTransition';
 import SyncConflictBanner from './components/SyncConflictBanner';
@@ -328,6 +329,7 @@ function AppContent() {
           <NavLink to="/settings" className="settings-link-btn" title="Settings & Family Invites" aria-label="Settings">
             <Settings size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
           </NavLink>
+          <NotificationBell />
         </div>
       </header>
 

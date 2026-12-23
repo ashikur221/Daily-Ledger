@@ -4,7 +4,6 @@ import { v4 as uuidv4 } from 'uuid';
 import { Plus, Wallet, Pencil, Receipt, ChevronRight } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
 import TransactionRow, { formatDateGroupHeading } from '../components/TransactionRow';
-import NotificationBell from '../components/NotificationBell';
 import db, { getScopedRecords } from '../db/localDb';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -338,7 +337,6 @@ export default function DashboardPage() {
             <Wallet size={18} strokeWidth={ICON_STROKE} className="finance-summary-icon" aria-hidden="true" />
             <h2>CASH SUMMARY</h2>
           </div>
-          <NotificationBell />
         </div>
 
         <div className="balance-screen" style={{ paddingTop: '8px', paddingBottom: '6px' }}>
