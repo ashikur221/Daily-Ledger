@@ -273,19 +273,37 @@ export default function ProductivityPage({ section = '' }) {
     }
     setIsChangingPin(true);
     try {
-      // Re-encrypt every vault item under the new PIN
+      // Phase 1: re-encrypt all items in memory first (no Dexie writes yet).
+      // This ensures that if any encryptSecret call fails, nothing is written
+      // and no mixed-encryption state can occur.
+      const reEncryptedItems = [];
       for (const item of vaultItems) {
         const existing = unlockedSecrets[item.localId];
         if (!existing) continue;
         const reEncrypted = await encryptSecret(JSON.stringify(existing), newPin);
-        const updated = preserveOwnership(
-          { ...item, data: { ...item.data, encryptedPayload: reEncrypted }, synced: false, clientUpdatedAt: new Date() },
-          item
+        reEncryptedItems.push(
+          preserveOwnership(
+            { ...item, data: { ...item.data, encryptedPayload: reEncrypted }, synced: false, clientUpdatedAt: new Date() },
+            item
+          )
         );
-        await db.tools.put(updated);
-        await queueSync('tools', item.localId);
       }
-      // Update the in-session master PIN
+
+      // Phase 2: write all updated items atomically in a single Dexie transaction.
+      // If any write fails the whole transaction rolls back — no partial state.
+      await db.transaction('rw', db.tools, async () => {
+        for (const updated of reEncryptedItems) {
+          await db.tools.put(updated);
+        }
+      });
+
+      // Phase 3: queue sync for each re-encrypted item (outside the transaction
+      // so a sync-queue failure does not roll back the already-committed crypto).
+      for (const updated of reEncryptedItems) {
+        await queueSync('tools', updated.localId);
+      }
+
+      // Phase 4: update the in-session master PIN only after all writes succeed.
       setMasterPin(newPin);
       setChangePinForm({ currentPin: '', newPin: '', confirmPin: '' });
       setShowChangePinModal(false);

@@ -45,6 +45,15 @@ test('handleChangeMasterPin re-encrypts vault items with new PIN', () => {
   assert.match(src, /setMasterPin\(newPin\)/, 'must update the in-session masterPin after re-encryption');
 });
 
+test('handleChangeMasterPin uses a Dexie transaction for atomic writes (no partial state)', () => {
+  const src = read('pages/ProductivityPage.jsx');
+  assert.match(src, /db\.transaction\(\s*['"]rw['"]/, 'must write inside a Dexie read-write transaction');
+  // setMasterPin must come AFTER the transaction block, not inside it
+  const txIdx = src.indexOf("db.transaction('rw'");
+  const setPinIdx = src.indexOf('setMasterPin(newPin)');
+  assert.ok(setPinIdx > txIdx, 'setMasterPin(newPin) must come after the Dexie transaction');
+});
+
 test('handleChangeMasterPin validates new PIN length and confirmation match', () => {
   const src = read('pages/ProductivityPage.jsx');
   assert.match(src, /newPin\.length\s*<\s*4/, 'must enforce minimum PIN length');
