@@ -25,6 +25,9 @@ export default function ToolsPage() {
   const [showDebtModal, setShowDebtModal] = useState(false);
   const [showRepayModal, setShowRepayModal] = useState(false);
   const [editingDebt, setEditingDebt] = useState(null);
+  // Phase 5A: guard against duplicate submits from repeated clicks/Enter.
+  const [isSavingDebt, setIsSavingDebt] = useState(false);
+  const [isSavingRepayment, setIsSavingRepayment] = useState(false);
 
   // Form states for Debt
   // Phase 5A: use the user's local calendar date for all form defaults.
@@ -228,6 +231,7 @@ export default function ToolsPage() {
   // Save Debt Record (Add or Update)
   const handleSaveDebt = async (e) => {
     e.preventDefault();
+    if (isSavingDebt) return;
     const num = toMoney(debtForm.amount);
     if (!isSafeMoney(num) || num <= 0) {
       toast.warning('Please enter a valid amount.');
@@ -238,6 +242,7 @@ export default function ToolsPage() {
       return;
     }
 
+    setIsSavingDebt(true);
     try {
       const now = new Date();
       if (editingDebt) {
@@ -343,6 +348,8 @@ export default function ToolsPage() {
     } catch (err) {
       console.error(err);
       toast.error('Failed to save record');
+    } finally {
+      setIsSavingDebt(false);
     }
   };
 
@@ -420,6 +427,7 @@ export default function ToolsPage() {
   // Save Repayment Record
   const handleSaveRepayment = async (e) => {
     e.preventDefault();
+    if (isSavingRepayment) return;
     if (!repayForm.debtId) {
       toast.warning('Please select a debt or loan to repay.');
       return;
@@ -436,6 +444,7 @@ export default function ToolsPage() {
       return;
     }
 
+    setIsSavingRepayment(true);
     try {
       const now = new Date();
       const repayLocalId = uuidv4();
@@ -507,6 +516,8 @@ export default function ToolsPage() {
     } catch (err) {
       console.error(err);
       toast.error('Failed to record repayment');
+    } finally {
+      setIsSavingRepayment(false);
     }
   };
 
@@ -1215,6 +1226,7 @@ export default function ToolsPage() {
                   <button
                     type="submit"
                     className="primary"
+                    disabled={isSavingDebt}
                     style={{
                       height: '42px',
                       padding: '0 24px',
@@ -1222,7 +1234,7 @@ export default function ToolsPage() {
                       fontWeight: 700,
                     }}
                   >
-                    {editingDebt ? 'Save Changes' : '+ Add Record'}
+                    {isSavingDebt ? 'Saving...' : editingDebt ? 'Save Changes' : '+ Add Record'}
                   </button>
                 </div>
               </div>
@@ -1379,6 +1391,7 @@ export default function ToolsPage() {
                 <button
                   type="submit"
                   className="primary"
+                  disabled={isSavingRepayment}
                   style={{
                     height: '42px',
                     padding: '0 24px',
@@ -1388,7 +1401,7 @@ export default function ToolsPage() {
                     borderColor: '#10b981',
                   }}
                 >
-                  Record Repayment
+                  {isSavingRepayment ? 'Saving...' : 'Record Repayment'}
                 </button>
               </div>
             </form>

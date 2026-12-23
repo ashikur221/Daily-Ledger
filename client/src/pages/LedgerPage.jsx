@@ -73,6 +73,8 @@ export default function LedgerPage({ initialType = '' }) {
   const [availableAccounts, setAvailableAccounts] = useState([]);
   const [showModal, setShowModal] = useState(false);
   const [editTx, setEditTx] = useState(null);
+  // Phase 5A: guard against duplicate submits from repeated clicks/Enter.
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [form, setForm] = useState({
     title: '',
     amount: '',
@@ -464,91 +466,97 @@ export default function LedgerPage({ initialType = '' }) {
 
   const handleSaveModal = async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const num = parseFloat(form.amount);
     if (isNaN(num) || num <= 0 || !form.title.trim()) {
       toast.error('Please enter a valid title and amount');
       return;
     }
 
-    const localId = editTx?.localId || uuidv4();
-    const chosenAccount = (form.account || 'Cash in Hand').trim();
-    // Phase 4C: stamp the stable account localId so later references survive renames.
-    const chosenAccountId =
-      (availableAccounts || []).find(
-        (a) => String(a.name || '').toLowerCase() === chosenAccount.toLowerCase()
-      )?.localId ?? null;
-    const baseTx = {
-      localId,
-      type: 'expense',
-      amount: num,
-      category: form.category || 'General',
-      account: chosenAccount,
-      accountLocalId: chosenAccountId,
-      date: new Date(form.date),
-      note: form.title.trim(),
-      synced: false,
-      isDeleted: 0,
-      clientUpdatedAt: new Date(),
-    };
+    setIsSubmitting(true);
+    try {
+      const localId = editTx?.localId || uuidv4();
+      const chosenAccount = (form.account || 'Cash in Hand').trim();
+      // Phase 4C: stamp the stable account localId so later references survive renames.
+      const chosenAccountId =
+        (availableAccounts || []).find(
+          (a) => String(a.name || '').toLowerCase() === chosenAccount.toLowerCase()
+        )?.localId ?? null;
+      const baseTx = {
+        localId,
+        type: 'expense',
+        amount: num,
+        category: form.category || 'General',
+        account: chosenAccount,
+        accountLocalId: chosenAccountId,
+        date: new Date(form.date),
+        note: form.title.trim(),
+        synced: false,
+        isDeleted: 0,
+        clientUpdatedAt: new Date(),
+      };
 
-    // C1: stamp the active owner on create; preserve the original owner on update.
-    // C7/C3: carry the authoritative base revision onto updates so the
-    // revision-protected sync queue sends the correct expectedRevision.
-    const record = editTx
-      ? preserveOwnership(
-          { ...baseTx, baseRevision: editTx.baseRevision ?? editTx.revision ?? null },
-          editTx
-        )
-      : stampOwnership(baseTx, getActiveUserId());
+      // C1: stamp the active owner on create; preserve the original owner on update.
+      // C7/C3: carry the authoritative base revision onto updates so the
+      // revision-protected sync queue sends the correct expectedRevision.
+      const record = editTx
+        ? preserveOwnership(
+            { ...baseTx, baseRevision: editTx.baseRevision ?? editTx.revision ?? null },
+            editTx
+          )
+        : stampOwnership(baseTx, getActiveUserId());
 
-    await db.transactions.put(record);
-    await queueSync('transactions', localId);
+      await db.transactions.put(record);
+      await queueSync('transactions', localId);
 
-    // Dynamic Balance Adjustment across Accounts
-    if (editTx) {
-      // Phase 4C: revert previous deduction by stable localId; never auto-create
-      // a phantom account if the original account was renamed or deleted.
-      await adjustAccountBalance(editTx.account || 'Cash in Hand', Number(editTx.amount), 'bank', {
-        accountLocalId: editTx.accountLocalId,
-        allowCreate: false,
-      });
-    }
-    // Apply new expense deduction
-    await adjustAccountBalance(chosenAccount, -num, 'bank', { accountLocalId: chosenAccountId });
-
-    // C7: updates are pushed ONLY through the revision-protected sync queue
-    // (queueSync above). There is intentionally no direct PUT here — a stale
-    // direct write used to succeed silently (last-writer-wins) and de-queue the
-    // guarded push. Creates stay conflict-free (the server keys on localId and
-    // de-duplicates identical creates), so they are still sent immediately.
-    if (isOnline && !editTx) {
-      try {
-        const { data } = await api.post('/transactions', record, {
-          headers: { 'X-Ledger-Protocol-Version': '2' },
+      // Dynamic Balance Adjustment across Accounts
+      if (editTx) {
+        // Phase 4C: revert previous deduction by stable localId; never auto-create
+        // a phantom account if the original account was renamed or deleted.
+        await adjustAccountBalance(editTx.account || 'Cash in Hand', Number(editTx.amount), 'bank', {
+          accountLocalId: editTx.accountLocalId,
+          allowCreate: false,
         });
-        if (data?.pendingReview) {
-          // Phase 0: parked server-side for ledger review without applying its
-          // balance effect. Keep it queued so the durable conflict surface
-          // reports it — never silently de-queue it.
-          await refreshPendingCount();
-        } else {
-          const rev = data?.transaction?.revision;
-          await db.transactions.update(localId, {
-            synced: true,
-            ...(rev !== undefined ? { baseRevision: rev, revision: rev } : {}),
-          });
-          await db.syncQueue
-            .where({ userId: getActiveUserId(), entity: 'transactions', localId })
-            .delete();
-        }
-      } catch {}
-    }
+      }
+      // Apply new expense deduction
+      await adjustAccountBalance(chosenAccount, -num, 'bank', { accountLocalId: chosenAccountId });
 
-    await refreshPendingCount();
-    toast.success(editTx ? 'Expense updated successfully!' : 'Expense added successfully!');
-    setShowModal(false);
-    setEditTx(null);
-    loadTransactions();
+      // C7: updates are pushed ONLY through the revision-protected sync queue
+      // (queueSync above). There is intentionally no direct PUT here — a stale
+      // direct write used to succeed silently (last-writer-wins) and de-queue the
+      // guarded push. Creates stay conflict-free (the server keys on localId and
+      // de-duplicates identical creates), so they are still sent immediately.
+      if (isOnline && !editTx) {
+        try {
+          const { data } = await api.post('/transactions', record, {
+            headers: { 'X-Ledger-Protocol-Version': '2' },
+          });
+          if (data?.pendingReview) {
+            // Phase 0: parked server-side for ledger review without applying its
+            // balance effect. Keep it queued so the durable conflict surface
+            // reports it — never silently de-queue it.
+            await refreshPendingCount();
+          } else {
+            const rev = data?.transaction?.revision;
+            await db.transactions.update(localId, {
+              synced: true,
+              ...(rev !== undefined ? { baseRevision: rev, revision: rev } : {}),
+            });
+            await db.syncQueue
+              .where({ userId: getActiveUserId(), entity: 'transactions', localId })
+              .delete();
+          }
+        } catch {}
+      }
+
+      await refreshPendingCount();
+      toast.success(editTx ? 'Expense updated successfully!' : 'Expense added successfully!');
+      setShowModal(false);
+      setEditTx(null);
+      loadTransactions();
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleDelete = async (tx) => {
@@ -1143,8 +1151,8 @@ export default function LedgerPage({ initialType = '' }) {
                 >
                   Cancel
                 </button>
-                <button type="submit" className="primary">
-                  {editTx ? 'Save Changes' : 'Add Expense'}
+                <button type="submit" className="primary" disabled={isSubmitting}>
+                  {isSubmitting ? 'Saving...' : editTx ? 'Save Changes' : 'Add Expense'}
                 </button>
               </div>
             </form>

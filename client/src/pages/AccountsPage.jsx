@@ -50,6 +50,8 @@ export default function AccountsPage() {
   const [viewingDocument, setViewingDocument] = useState(null);
   const [isUploadingDoc, setIsUploadingDoc] = useState(false);
   const [isSavingAccount, setIsSavingAccount] = useState(false);
+  // Phase 5A: guard against duplicate submits from repeated clicks/Enter.
+  const [isTransferring, setIsTransferring] = useState(false);
 
   // Statement Drawer Search
   const [statementSearch, setStatementSearch] = useState('');
@@ -444,6 +446,8 @@ export default function AccountsPage() {
   // Execute Transfer
   const handleExecuteTransfer = async (e) => {
     e.preventDefault();
+    if (isTransferring) return;
+    setIsTransferring(true);
     try {
       await recordInterAccountTransfer({
         fromAccount: transferForm.fromAccount,
@@ -462,6 +466,8 @@ export default function AccountsPage() {
       await loadAllData();
     } catch (err) {
       toast.error(err.message || 'Transfer failed');
+    } finally {
+      setIsTransferring(false);
     }
   };
 
@@ -989,13 +995,14 @@ export default function AccountsPage() {
                 <button
                   type="submit"
                   className="primary"
+                  disabled={isTransferring}
                   style={{
                     fontWeight: 700,
                     background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
                     borderColor: '#f59e0b',
                   }}
                 >
-                  ⇄ Complete Transfer
+                  {isTransferring ? 'Processing...' : '⇄ Complete Transfer'}
                 </button>
               </div>
             </form>

@@ -397,6 +397,17 @@
 - **ToolsPage `todayStr` is computed at module render time.** `localTodayKey()` is called once when the component first renders, the same as the old `new Date().toISOString().split('T')[0]`. A session that spans local midnight will not update either — this is acceptable existing behavior.
 - **Remaining deferred items (Phase 5B+):** `filteredTotal`/`group.total` raw reduce (display drift only), `fmt` locale inconsistency (en-IN vs en-US), AiPage offline fallback raw reduce totals, CSV export filename UTC stamp — all explicitly deferred to Phase 5B/5C per the Phase 5 plan.
 
+## 4g. Roadmap Phase 5A — Duplicate Transaction Prevention (2026-12-23)
+- **Roadmap item 5A — Duplicate Transaction Prevention (UI submit guard):** `IMPLEMENTED` / `AWAITING OWNER REVIEW` (not merged, not deployed; **no server, schema, ledger, balance, migration or production-data change**)
+  - Branch: `fix/p0-batch2b1-local-user-isolation`; baseline/parent `a514a1b` (Phase 6 documentation commit); implementation + focused tests + this documentation commit — pushed; remote HEAD matches local HEAD.
+  - Scope: roadmap 5A ("Prevent duplicate entries caused by repeated clicks or submissions"). This is a **UI-only** layer. The **server-side idempotency protection is reused, not duplicated** — `BalanceLedger.idempotencyKey` with the unique `{ userId, idempotencyKey }` index and the `localId`-keyed create de-dup (`server/services/balanceLedgerService.js`) are unchanged; no backend work.
+  - **Gap closed — five financial entry forms had no in-flight submit guard:** `LedgerPage.handleSaveModal`, `TransactionsPage.handleSaveModal`, `ToolsPage.handleSaveDebt`, `ToolsPage.handleSaveRepayment`, `AccountsPage.handleExecuteTransfer`. Each now: (a) early-returns while a submit is in flight (`if (<guard>) return;`), (b) sets the guard **after** synchronous validation passes (so an invalid form never locks the button), (c) wraps the write in `try/finally` so the guard always clears, and (d) disables + relabels its submit button while busy (`Saving...` / `Processing...`).
+  - New state: `isSubmitting` (LedgerPage, TransactionsPage), `isSavingDebt` + `isSavingRepayment` (ToolsPage), `isTransferring` (AccountsPage transfer).
+  - **Already guarded (verified unchanged):** `DashboardPage.handleSaveExpenseModal`, `DepositsPage.handleSaveIncome`, `AccountsPage.handleSaveAccount` (`isSavingAccount`), `AdminPage` (`isSubmitting`).
+  - **Tests:** new `client/tests/batch5aDuplicateSubmitPrevention.test.js` (**6 tests**) — source-contract assertions (the established style of `batch2b1Isolation.test.js` / `batch3bRestoreContract.test.js`) pinning the guard wiring for each of the five forms, plus a non-regression check that the three pre-existing guards still hold.
+  - Verified: client `node --test` → **247 pass / 0 fail** (241 prior + 6 new); `vite build` → **success** (523ms); `npm run lint` → **0 errors** (95 pre-existing warnings; no new warnings).
+  - **No server change.** Client-only. Remaining action: owner/PM review and acceptance. No merge/deploy/migration performed.
+
 ## 5. Batch 2B-1A — Remaining Verification Gaps (owner review items)
 - **~~No browser-level integration coverage.~~ ADDRESSED by Batch 1 (`c15e8e1`, see §3).** Previously the client test runner was plain `node --test` with no `fake-indexeddb`/`jsdom`/`vitest`; the actual Dexie runtime operations (scoped `where('userId').equals(...)` reads) and the `v2 → v3` `.upgrade()` migration were **not executed** by any automated test. Batch 1 now adds a `fake-indexeddb`-backed runtime harness (`client/tests/harness/setup.mjs`) with `client/tests/dbRuntime.test.js` executing the v2→v3 migration (incl. `baseRevision` back-fill and notification quarantine), scoped-read isolation, queue durability across close/reopen, conflict persist-before-dequeue ordering, conflict restoration, and cold-start/offline identity binding against a real in-memory IndexedDB. The pure `userScope.js` contract and `offlineAuth.js` (PBKDF2) logic remain covered as before.
 - **After Batch 1 — remaining static-only / out-of-harness coverage.** (a) **Partly addressed by Phase 2.1 Batch 2** — `NeedsAttentionBanner.jsx` and `ParkedWritesPanel.jsx` are now rendered by a real-DOM harness (`client/tests/batch2b1RecoveryUi.dom.test.js`, see §3). Still **not** runtime-rendered: `SyncConflictBanner.jsx` rendering and the page-level write routing are verified by static source-contract assertions + code review. (b) `flushSyncQueue`'s network response shapes are exercised only through the in-process api double; the real axios interceptors (`services/api.js` 401 refresh, 503 passthrough) are not executed (the module is deliberately stubbed). (c) **MongoDB-replica / Mongoose** behaviour (`Account.findOneAndUpdate`, `LegacySnapshotWrite` upsert, atomic ledger application) remains CI-only — no local replica set on this Windows workstation. (d) The remaining client suites (`batch2b1Isolation`, `batch2b2Remediation`, `batch2cPhase0QueueRetention`, `syncContractBatch2B2`, `startupOptimization`, `localUserIsolation`) stay **static source-contract** assertions by design.
@@ -417,11 +428,13 @@
 
 ### 6a. Roadmap Phase 5 completeness
 
-The roadmap in `Daily_Ledger_Development_Roadmap.md` (§Phase 5, items **5A–5H**) is still **all unchecked `[ ]`**. A whole-repository search finds the item names ("Duplicate Transaction Prevention", "Reports Page", "Global Notification Access", "PWA Update Safety", …) **only** in that roadmap file — no commit, test, or status entry claims them done.
+The roadmap in `Daily_Ledger_Development_Roadmap.md` (§Phase 5, items **5A–5H**) is **all unchecked `[ ]`** in that file. A whole-repository search finds the item names ("Duplicate Transaction Prevention", "Reports Page", "Global Notification Access", "PWA Update Safety", …) **only** in that roadmap file — no commit, test, or status entry claims them done.
 
-**Discrepancy (recorded, not resolved):** the *tracked* work labelled "Phase 5A–5D" in this document is a **different scope** (client date/money fixes P5-01…P5-12 plus the Phase 5D DOM test suite). No mapping document links the roadmap's **5A–5H (UX reliability)** items to the implementation batches — the evidence-only mapping is given in §6e. The roadmap Phase 5 items therefore **cannot be confirmed complete** — they are **UNVERIFIED**, and the following remain open per the roadmap:
+> **Update 2026-12-23:** roadmap item **5A** is now **implemented on this branch** — see §4g (`client/tests/batch5aDuplicateSubmitPrevention.test.js`). Items **5B–5H** remain unchecked/unverified.
 
-- **Roadmap 5A** Duplicate Transaction Prevention — no dedicated evidence of submission/duplicate-click protection.
+**Discrepancy (recorded, not resolved):** the *tracked* work labelled "Phase 5A–5D" in this document is a **different scope** (client date/money fixes P5-01…P5-12 plus the Phase 5D DOM test suite). No mapping document links the roadmap's **5A–5H (UX reliability)** items to the implementation batches — the evidence-only mapping is given in §6e. Roadmap **5A** is now closed on this branch (§4g); the remaining **5B–5H** items **cannot be confirmed complete** and remain **UNVERIFIED** per the roadmap:
+
+- **Roadmap 5A** Duplicate Transaction Prevention — **implemented on this branch** (§4g, 2026-12-23): UI submit guards on the five previously unguarded financial entry forms, reusing the server ledger idempotency keys (no backend change).
 - **Roadmap 5B → 5H** (Expense/Ledger navigation & CTA, Reports page & routing, Dashboard daily list, Global notification access, Offline Goal Planner, Settings/Vault, PWA update safety / loading / accessibility) — corresponding pages exist (`ReportsPage.jsx`, `NotificationsPage.jsx`, `SettingsPage.jsx`, `ToolsPage.jsx`), but the roadmap's acceptance intent is **not** evidenced as verified.
 
 > No scope was expanded to close these; they are reported as remaining/unverified items only.
@@ -484,7 +497,7 @@ The branch is **code-ready on the six verified surfaces and CI is green on the e
 
 | Roadmap item | Intent | Coverage by tracked work | Status |
 | --- | --- | --- | --- |
-| **5A** Duplicate Transaction Prevention | Block duplicate entries from repeated clicks/submits | None dedicated (server ledger idempotency keys exist at the data layer; no UI submit-guard evidenced) | **Not implemented** |
+| **5A** Duplicate Transaction Prevention | Block duplicate entries from repeated clicks/submits | **Implemented on this branch (§4g, 2026-12-23):** UI submit guard on the five previously unguarded financial entry forms, reusing the server ledger idempotency keys | **Completed (this branch)** |
 | **5B** Expense/Ledger Navigation & Missing CTA | Fix navigation + missing add-entry actions | None (LedgerPage/TransactionsPage touched only for money/date display) | **Not implemented** |
 | **5C** Reports Page & Routing | Restore a functional reports experience | None dedicated (ReportsPage has Phase 4A timezone grouping only; the name collides with tracked "Phase 5C" = AccountsPage dates) | **Not implemented** |
 | **5D** Dashboard Daily Transaction List | Correct the daily transaction list | None dedicated (DashboardPage touched for tz/balance/total only) | **Not implemented** |
@@ -493,7 +506,7 @@ The branch is **code-ready on the six verified surfaces and CI is green on the e
 | **5G** Settings Consolidation & Vault Improvements | Settings organization + Vault controls | Partial (client AES-256-GCM Vault exists; settings consolidation not evidenced) | **Partially covered** |
 | **5H** PWA Update Safety, Loading States & Accessibility | Non-disruptive updates, loading feedback, a11y | None dedicated (Workbox PWA exists; no update-safety/loading/a11y work evidenced) | **Not implemented** |
 
-**Conclusion:** of the 8 roadmap Phase 5 items — **0 completed, 1 partially covered (5G), 7 not implemented** on the current branch. The tracked "Phase 5A–5D" closes **no** roadmap Phase 5 item; it advances roadmap Phase 4 (4C/4D) and Phase 6B. This mapping is derived only from existing evidence (§4c–§4f and the roadmap file); no new code or audit was performed.
+**Conclusion:** of the 8 roadmap Phase 5 items — **1 completed (5A — this branch, §4g), 1 partially covered (5G), 6 not implemented** on the current branch. The *tracked* "Phase 5A–5D" batches close **no** roadmap Phase 5 item (they advance roadmap Phase 4 / 6B); roadmap **5A** is closed by the dedicated §4g work. This mapping is derived only from existing evidence (§4c–§4f, §4g and the roadmap file).
 
 ---
 
