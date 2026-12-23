@@ -369,17 +369,19 @@ export default function AiPage() {
       const allocated = parseFloat(goalForm.allocatedSavings) || 0;
       const remaining = Math.max(0, target - allocated);
       const monthly = Math.ceil(remaining / months);
+      const completionDate = new Date(Date.now() + months * 30 * 24 * 60 * 60 * 1000)
+        .toLocaleDateString('en-GB', { month: 'short', year: 'numeric' });
 
       setGoalResult({
         goalName: goalForm.goalName || 'Financial Goal',
         targetAmount: target,
-        allocatedSavings: allocated,
-        remainingAmount: remaining,
         targetMonths: months,
-        monthlySavingsRequired: monthly,
-        isFeasible: true,
-        projectedCompletionDate: new Date(Date.now() + months * 30 * 24 * 60 * 60 * 1000).toISOString(),
-        feasibilityNote: '📱 Calculated directly on your phone using local offline arithmetic (no Wi-Fi needed).',
+        feasibility: monthly <= allocated * 0.5 ? 'Comfortable' : 'Achievable',
+        remainingTarget: remaining,
+        requiredMonthlySavings: monthly,
+        estimatedCompletionDate: completionDate,
+        advice: '📱 Calculated locally on your device (offline). Connect to get a full AI-powered plan.',
+        emergencyBufferPreserved: 0,
       });
       toast.info('Goal calculated locally on device');
     } finally {
