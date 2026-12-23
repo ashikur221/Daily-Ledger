@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { v4 as uuidv4 } from 'uuid';
-import { ListOrdered, Receipt, Search, Tag, X } from 'lucide-react';
+import { ListOrdered, Receipt, Search, Tag, X, Plus } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
 import DateFilterBar from '../components/DateFilterBar';
 import db, { getScopedRecords } from '../db/localDb';
@@ -274,6 +274,23 @@ export default function TransactionsPage() {
     };
   }, [availableAccounts, form.account]);
 
+  // Roadmap 5B: open the shared expense modal in *add* mode (no editingTx),
+  // defaulting to the caller's day (or today) and the primary non-asset account.
+  const handleOpenAddForDate = (dateKey) => {
+    setEditTx(null);
+    const defaultAcc =
+      availableAccounts.find((a) => a.type !== 'fdr' && a.type !== 'asset')?.name ||
+      'Cash in Hand';
+    setForm({
+      title: '',
+      amount: '',
+      category: 'Food & drinks',
+      account: defaultAcc,
+      date: dateKey || localTodayKey(),
+    });
+    setShowModal(true);
+  };
+
   const handleOpenEdit = (tx) => {
     setEditTx(tx);
     setForm({
@@ -428,6 +445,16 @@ export default function TransactionsPage() {
                 : `Chronological expense history grouped by date (${allExpenses.length} entries).`}
             </p>
           </div>
+          {/* Roadmap 5B: add-entry action reachable straight from the Transaction List. */}
+          <button
+            type="button"
+            className="primary"
+            onClick={() => handleOpenAddForDate()}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+          >
+            <Plus size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            <span>Add Expense</span>
+          </button>
         </div>
 
         <DateFilterBar selectedDate={selectedDate} onChangeDate={setSelectedDate} />

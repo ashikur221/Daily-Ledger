@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { Receipt, Search, X, Copy, Share2, Tag, Download, FileText, BarChart3 } from 'lucide-react';
+import { Receipt, Search, X, Copy, Share2, Tag, Download, FileText, BarChart3, Plus } from 'lucide-react';
 import { ICON_STROKE } from '../components/AppIcons';
 import db, { getScopedRecords } from '../db/localDb';
 import api from '../services/api';
@@ -704,6 +704,19 @@ export default function LedgerPage({ initialType = '' }) {
                   : `Calculated from ${uniqueRecordedDays} recorded days`}
               </div>
             </div>
+          </div>
+
+          {/* Roadmap 5B: surface the add-expense action on the Expenses page itself. */}
+          <div className="balance-actions">
+            <button
+              type="button"
+              onClick={() => handleOpenAddForDate()}
+              className="balance-action"
+              style={{ gap: '8px' }}
+            >
+              <Plus size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              Add Expense
+            </button>
           </div>
         </div>
       </div>
