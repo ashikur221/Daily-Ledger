@@ -27,7 +27,7 @@ import { recordInterAccountTransfer } from '../services/accountService';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
-import { getExpenseDateKey, localTodayKey } from '../utils/dateFilters';
+import { getExpenseDateKey, localTodayKey, formatShortHumanDate } from '../utils/dateFilters';
 
 export default function AccountsPage() {
   const { isOnline, refreshPendingCount } = useAuth();
@@ -497,11 +497,9 @@ export default function AccountsPage() {
         isExpense,
         isIncome,
         displaySign: isExpense ? '−' : '+',
-        formattedDate: new Date(t.date).toLocaleDateString('en-GB', {
-          day: 'numeric',
-          month: 'short',
-          year: 'numeric',
-        }),
+        // Phase 5C: use getExpenseDateKey (timezone-safe) + formatShortHumanDate
+        // so bare YYYY-MM-DD dates are not shifted by UTC midnight parsing.
+        formattedDate: formatShortHumanDate(getExpenseDateKey(t.date)),
       };
     });
 
