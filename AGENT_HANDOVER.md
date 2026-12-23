@@ -702,3 +702,10 @@ A **commit and push to the feature branch only** was performed for Batch 2B-1A (
 - **Next agent:** update this section per the Permanent Protocol (Section 0) before stopping or switching.
 
 > **Reminder:** This file mixes verified facts (Section 3, 6a, 8), historical documentation (Section 5, 7, 10), and open/unverified items (Section 4, 6b, 7). Re-verify UNVERIFIED items before relying on them.
+
+---
+
+## Phase 6F Update (2026-12-24 00:55 +06:00)
+- **Completed:** LOW-1 (removed `refreshToken` from `login` JSON response while preserving `httpOnly` cookie + `/auth/refresh` fallback) and LOW-2 (removed password-match `console.log`) in `server/controllers/authController.js`.
+- **Tests:** `node --test server/tests/authBatch2.test.js` → 4/4 passed; all 6 server auth/security suites (`authBatch2`, `authBatch3`, `authBatch4`, `tokenHash`, `userSerialization`, `proxyCors`) pass.
+- **Next Action:** Owner/PM review of Phase 6F commit on `fix/p0-batch2b1-local-user-isolation`.

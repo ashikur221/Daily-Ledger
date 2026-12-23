@@ -695,3 +695,11 @@ The branch is **code-ready on the six verified surfaces and CI is green on the e
 ---
 
 *See [Development Roadmap](./docs/project/DEVELOPMENT_ROADMAP.md) for dependency order and [Release Policy](./docs/engineering/RELEASE_POLICY.md) for promotion gates.*
+
+---
+
+## Phase 6F — Security Fixes (LOW-1 & LOW-2)
+- **Status:** `IMPLEMENTED` / `AWAITING OWNER REVIEW` (branch `fix/p0-batch2b1-local-user-isolation`, not merged, not deployed).
+- **LOW-1:** Removed `refreshToken` from `POST /api/auth/login` JSON response body in `server/controllers/authController.js`; `httpOnly` cookie remains set via `setRefreshCookie()`, and `/api/auth/refresh` continues returning `refreshToken` in the body as fallback for cookie-blocked environments.
+- **LOW-2:** Removed `console.log('[AUTH] Password match result ...')` from `login` in `server/controllers/authController.js`.
+- **Tests:** Updated `server/tests/authBatch2.test.js` (4/4 passed) to verify `res.body.refreshToken === undefined`, `httpOnly` cookie hash, and absence of password-match console logging.
