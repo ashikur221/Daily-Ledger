@@ -720,3 +720,4 @@ A **commit and push to the feature branch only** was performed for Batch 2B-1A (
 - **UI Adjustment (Uncommitted, Awaiting Visual Approval):** Removed the "Add Expense" button from `client/src/pages/LedgerPage.jsx` (`/ledger`).
 - **Approved & Committed (`main`):** Expense tab "Add Expense" button removal visually approved and pushed to `main`.
 - **Offline Sync Idempotency Fix (Uncommitted, Verified):** `server/services/balanceLedgerService.js` now deduplicates lost-response `upsert` retries with `expectedRevision: null` by `(userId, localId)` + payload. `balanceIntegrityBatch1.test.js` (11/11) and `syncContractBatch2B2.test.js` (5/5) passed.
+- **Production `/api/health` Fix (Uncommitted, Verified):** Updated `client/src/pages/LoginPage.jsx` to use `'/api'` in production. `dbRuntime.test.js` + `vercelProxyConfig.test.js` (11/11) and `npm run build` passed.

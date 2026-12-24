@@ -24,7 +24,7 @@ export default function LoginPage() {
   useEffect(() => {
     markStartup('dl:first_usable', { route: '/login' });
     if (navigator.onLine) {
-      const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+      const apiUrl = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:5000/api');
       fetch(`${apiUrl}/health`).catch(() => {});
     }
   }, []);
