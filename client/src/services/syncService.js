@@ -156,22 +156,32 @@ export const flushSyncQueue = async () => {
   let totalConflicts = 0;
   let totalPendingReview = 0;
   let totalNeedsAttention = 0;
+  let totalOrphanedRemoved = 0;
 
   for (const [entity, items] of Object.entries(byEntity)) {
     if (myEpoch !== getSyncEpoch() || myUserId !== getActiveUserId()) {
       return { synced: totalSynced, failed: totalFailed, aborted: true };
     }
     try {
+      const orphanedIds = [];
       const records = await Promise.all(
         items.map(async (item) => {
           const record = await db[entity].get(item.localId);
-          if (!record) return null;
+          if (!record) {
+            orphanedIds.push(item.id);
+            return null;
+          }
           return {
             ...record,
             expectedRevision: record.baseRevision ?? record.revision ?? null,
           };
         })
       );
+
+      if (orphanedIds.length > 0) {
+        await Promise.all(orphanedIds.map((id) => db.syncQueue.delete(id)));
+        totalOrphanedRemoved += orphanedIds.length;
+      }
 
       const validRecords = records.filter(Boolean);
       if (validRecords.length === 0) continue;
@@ -273,6 +283,10 @@ export const flushSyncQueue = async () => {
       }
       totalFailed += items.length;
     }
+  }
+
+  if (totalSynced > 0 || totalConflicts > 0 || totalPendingReview > 0 || totalOrphanedRemoved > 0) {
+    window.dispatchEvent(new CustomEvent('daily_ledger:sync_completed'));
   }
 
   return {

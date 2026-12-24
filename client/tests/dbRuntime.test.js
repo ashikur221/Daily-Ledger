@@ -472,3 +472,32 @@ test('L4: a failed flush applies backoff, retains the write, caps retries and du
     clearHttpHandler();
   }
 });
+
+test('orphaned syncQueue rows are removed and dispatch daily_ledger:sync_completed even with 0 synced items', async () => {
+  setActiveUserId('user-orphan');
+
+  await db.syncQueue.add({
+    userId: 'user-orphan',
+    entity: 'transactions',
+    localId: 'missing-tx-1',
+    operation: 'upsert',
+    retries: 0,
+    createdAt: new Date(),
+  });
+
+  let completedEvents = 0;
+  const origDispatch = globalThis.window.dispatchEvent;
+  globalThis.window.dispatchEvent = (ev) => {
+    if (ev?.type === 'daily_ledger:sync_completed') completedEvents += 1;
+    return origDispatch ? origDispatch.call(globalThis.window, ev) : true;
+  };
+
+  try {
+    const res = await flushSyncQueue();
+    assert.equal(res.synced, 0);
+    assert.equal(await db.syncQueue.where('userId').equals('user-orphan').count(), 0);
+    assert.equal(completedEvents, 1);
+  } finally {
+    globalThis.window.dispatchEvent = origDispatch;
+  }
+});
